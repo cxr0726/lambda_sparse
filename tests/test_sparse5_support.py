@@ -131,6 +131,30 @@ class Sparse5SupportTests(unittest.TestCase):
             np.testing.assert_allclose(action[0, :2], [0.0, 0.0], atol=1e-6)
             self.assertAlmostEqual(float(action[0, 2]), 0.78, places=6)
 
+    def test_dual_path_proprio_enabled_for_sparse5_only_in_discrete_vlm(self):
+        from types import SimpleNamespace
+        from lambda0.models.modeling_lambda0 import Lambda0
+        from lambda0.models.state_conditioning import DISCRETE_VLM
+
+        dummy = SimpleNamespace(
+            use_proprio=True,
+            state_conditioning_mode=DISCRETE_VLM,
+        )
+        proprio = torch.arange(2 * 138, dtype=torch.float32).reshape(2, 138) + 1.0
+        mask = torch.zeros((2, 138), dtype=torch.bool)
+        mask[:, :46] = True
+        space_ids = torch.tensor([5, 6], dtype=torch.long)
+
+        enc_p, enc_m = Lambda0._select_action_expert_proprio(
+            dummy, proprio, mask, space_ids
+        )
+        # Legacy id=5 must remain zeroed in discrete_vlm mode
+        torch.testing.assert_close(enc_p[0], torch.zeros_like(proprio[0]))
+        self.assertFalse(bool(enc_m[0].any()))
+        # Sparse5 id=6 receives exact continuous proprio + valid mask (dual-path)
+        torch.testing.assert_close(enc_p[1], proprio[1])
+        torch.testing.assert_close(enc_m[1], mask[1])
+
 
 if __name__ == "__main__":
     unittest.main()

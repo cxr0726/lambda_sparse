@@ -263,6 +263,17 @@ def main() -> None:
             action_expert_noise_samples=4,
             noise_seed=1234,
         )
+        # Verify id=6 dual-path continuous proprio is live under discrete_vlm + freeze_vlm
+        perturbed_proprio_inputs = {k: train_inputs[k] for k in forward_keys if k in train_inputs}
+        p_alt = perturbed_proprio_inputs["proprio"].clone()
+        p_alt[:, :46] = -p_alt[:, :46]
+        perturbed_proprio_inputs["proprio"] = p_alt
+        out_train_alt_proprio = model(
+            **perturbed_proprio_inputs,
+            rtc_max_delay=0,
+            action_expert_noise_samples=4,
+            noise_seed=1234,
+        )
         out_tail_clean = model(
             **{k: tail_inputs[k] for k in forward_keys if k in tail_inputs},
             rtc_max_delay=0,
@@ -283,15 +294,18 @@ def main() -> None:
         )
 
     loss_train = float(out_train["loss"].item())
+    loss_train_alt = float(out_train_alt_proprio["loss"].item())
+    dual_path_delta = abs(loss_train - loss_train_alt)
     loss_tail_clean = float(out_tail_clean["loss"].item())
     loss_tail_corrupt = float(out_tail_corrupt["loss"].item())
     tail_diff = abs(loss_tail_clean - loss_tail_corrupt)
     assert np.isfinite(loss_train) and loss_train > 0.0
+    assert dual_path_delta > 1e-6, f"Expected id=6 dual-path continuous proprio to affect loss, got delta={dual_path_delta}"
     assert np.isfinite(loss_tail_clean) and loss_tail_clean > 0.0
     assert tail_diff == 0.0, f"Tail mask leaked into loss: diff={tail_diff}"
 
     print("=== [5/6] Real No-Grad Forward Pass & Flow-Matching Loss PASSED ===")
-    print(f"  train_batch velocity loss (4 noise samples): {loss_train:.6f}")
+    print(f"  train_batch velocity loss (4 noise samples): {loss_train:.6f} (dual-path proprio delta={dual_path_delta:.6f} > 0 OK)")
     print(f"  tail_batch  velocity loss (clean vs +1e5 padded tail): {loss_tail_clean:.6f} vs {loss_tail_corrupt:.6f} (diff={tail_diff:.1e})")
 
     # 6. Real ODE action generation + denormalization check

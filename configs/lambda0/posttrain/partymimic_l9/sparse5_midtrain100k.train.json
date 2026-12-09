@@ -15,7 +15,7 @@
   "rtc": false,
   "resume": "auto",
   "training": {
-    "iters": 20000,
+    "iters": 40000,
     "num_domains": 30,
     "trainable_action_space_ids": [6],
     "freeze_vlm": true,
@@ -35,7 +35,7 @@
     "validation_samples_per_episode": 8,
     "validation_max_batches": 0,
     "validation_action_chunk_steps": 10,
-    "save_interval": 2000,
+    "save_interval": 10000,
     "log_interval": 10,
     "gradient_checkpointing": false,
     "action_expert_gradient_checkpointing": false,

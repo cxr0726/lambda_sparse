@@ -10,7 +10,11 @@ from transformers.modeling_utils import PreTrainedModel
 
 from .action_expert import LayerwiseActionExpert
 from .action_loss import compute_heterogeneous_loss
-from .action_specs import action_space_config, action_space_specs_from_config
+from .action_specs import (
+    ROBOT_PARTYMIMIC_SPARSE5,
+    action_space_config,
+    action_space_specs_from_config,
+)
 from .configuration_lambda0 import ACTION_CHUNK_SIZE, Lambda0Config
 from .heterogeneous_action_space import HeterogeneousActionSpace
 from .state_conditioning import (
@@ -363,6 +367,35 @@ class Lambda0(PreTrainedModel):
             "auxiliary_mask": auxiliary_mask,
         }
 
+    def _select_action_expert_proprio(
+        self,
+        proprio: torch.Tensor,
+        proprio_valid_mask: torch.BoolTensor,
+        action_space_id: torch.LongTensor,
+    ) -> tuple[torch.Tensor, torch.BoolTensor]:
+        """Select continuous proprio passed to the Action Expert encoder.
+
+        In `continuous_action_expert` mode, all spaces receive continuous proprio.
+        In `discrete_vlm` mode, legacy spaces (`id=0..5`) keep zeroed continuous proprio
+        for midtrain parity, while `id=6` (`robot_partymimic_sparse5`) receives dual-path
+        conditioning (256-bin discrete VLM tokens + continuous 46D float proprio into
+        `action_encoders["6"]`) to avoid state quantization loss when VLM is frozen.
+        """
+        if not self.use_proprio:
+            return torch.zeros_like(proprio), torch.zeros_like(proprio_valid_mask)
+        if self.state_conditioning_mode == CONTINUOUS_ACTION_EXPERT:
+            return proprio, proprio_valid_mask
+        dual_path = (
+            action_space_id.reshape(-1) == ROBOT_PARTYMIMIC_SPARSE5.id
+        ).unsqueeze(-1)
+        if not bool(dual_path.any()):
+            return torch.zeros_like(proprio), torch.zeros_like(proprio_valid_mask)
+        encoded_proprio = torch.where(dual_path, proprio, torch.zeros_like(proprio))
+        encoded_proprio_mask = torch.where(
+            dual_path, proprio_valid_mask, torch.zeros_like(proprio_valid_mask)
+        )
+        return encoded_proprio, encoded_proprio_mask
+
     def forward(
         self,
         input_ids: torch.LongTensor,
@@ -438,12 +471,9 @@ class Lambda0(PreTrainedModel):
         proprio_valid_mask = proprio_valid_mask.to(
             device=proprio.device, dtype=torch.bool
         )
-        if self.use_proprio and self.state_conditioning_mode == CONTINUOUS_ACTION_EXPERT:
-            encoded_proprio = proprio
-            encoded_proprio_mask = proprio_valid_mask
-        else:
-            encoded_proprio = torch.zeros_like(proprio)
-            encoded_proprio_mask = torch.zeros_like(proprio_valid_mask)
+        encoded_proprio, encoded_proprio_mask = self._select_action_expert_proprio(
+            proprio, proprio_valid_mask, action_space_id
+        )
         generator = None
         if noise_seed is not None:
             generator = torch.Generator(device=action.device)
@@ -571,12 +601,9 @@ class Lambda0(PreTrainedModel):
         proprio_valid_mask = proprio_valid_mask.to(
             device=proprio.device, dtype=torch.bool
         )
-        if self.use_proprio and self.state_conditioning_mode == CONTINUOUS_ACTION_EXPERT:
-            encoded_proprio = proprio
-            encoded_proprio_mask = proprio_valid_mask
-        else:
-            encoded_proprio = torch.zeros_like(proprio)
-            encoded_proprio_mask = torch.zeros_like(proprio_valid_mask)
+        encoded_proprio, encoded_proprio_mask = self._select_action_expert_proprio(
+            proprio, proprio_valid_mask, action_space_id
+        )
         action = torch.zeros(
             batch_size,
             self.num_actions,
