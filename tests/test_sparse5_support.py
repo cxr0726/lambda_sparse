@@ -1,0 +1,119 @@
+"""Unit tests for PartyMimic Sparse5 (id=6) action spec, handler, prepare, and loss masking."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import torch
+
+
+class Sparse5SupportTests(unittest.TestCase):
+    def test_robot_partymimic_sparse5_action_spec(self):
+        from lambda0.models.action_specs import (
+            ROBOT_PARTYMIMIC_SPARSE5,
+            get_action_space_spec,
+        )
+
+        spec = get_action_space_spec("robot_partymimic_sparse5")
+        self.assertEqual(spec, ROBOT_PARTYMIMIC_SPARSE5)
+        self.assertEqual(get_action_space_spec(6), ROBOT_PARTYMIMIC_SPARSE5)
+        self.assertEqual(spec.id, 6)
+        self.assertEqual(spec.proprio_dim, 34)
+        self.assertEqual(spec.action_dim, 53)
+        self.assertEqual(sum(b.width for b in spec.blocks), 53)
+
+    def test_extend_specs_adds_sparse5_without_changing_midtrain_heads(self):
+        from lambda0.models.action_specs import ACTION_SPACE_SPECS
+        from lambda0.models.heterogeneous_action_space import HeterogeneousActionSpace
+
+        midtrain_specs = {k: v for k, v in ACTION_SPACE_SPECS.items() if k < 6}
+        space = HeterogeneousActionSpace(
+            hidden_size=64, dim_time=16, action_space_specs=midtrain_specs
+        )
+        old_enc_w = space.action_encoders["2"].weight.detach().clone()
+        old_dec_w = space.action_decoders["5"].weight.detach().clone()
+
+        added = space.extend_specs(ACTION_SPACE_SPECS)
+        self.assertEqual(added, (6,))
+        self.assertIn("6", space.action_encoders)
+        self.assertIn("6", space.action_decoders)
+        self.assertEqual(space.action_encoders["6"].in_features, 53 + 2 * 34 + 16)
+        self.assertEqual(space.action_decoders["6"].out_features, 53)
+        torch.testing.assert_close(space.action_encoders["2"].weight, old_enc_w)
+        torch.testing.assert_close(space.action_decoders["5"].weight, old_dec_w)
+
+    def test_heterogeneous_loss_ignores_masked_tail_padding(self):
+        from lambda0.models.action_loss import compute_heterogeneous_loss
+        from lambda0.models.action_specs import MAX_ACTION_DIM
+
+        pred = torch.zeros((2, 50, MAX_ACTION_DIM))
+        target = torch.zeros((2, 50, MAX_ACTION_DIM))
+        mask = torch.zeros((2, 50, MAX_ACTION_DIM), dtype=torch.bool)
+        # Sample 0: full 50 valid rows; Sample 1: only first 10 valid rows, huge garbage on padded tail
+        mask[0, :, :53] = True
+        mask[1, :10, :53] = True
+        target[0, :, :53] = 1.0
+        target[1, :10, :53] = 1.0
+        target[1, 10:, :53] = 1e6  # padded tail must have ZERO effect on loss!
+
+        out = compute_heterogeneous_loss(
+            pred, target, torch.tensor([6, 6]), valid_mask=mask
+        )
+        self.assertAlmostEqual(float(out["loss"].item()), 1.0, places=6)
+
+    def test_load_sparse5_parquet_and_raw_episode(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from lambda0.data.domain_handler.sparse5 import (
+            load_sparse5_anchored_rows,
+            sparse5_valid_action_row_count,
+        )
+        from lambda0.data.prepare import raw_episode
+
+        n = 60
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parquet_path = root / "data/chunk-000/episode_000000.parquet"
+            parquet_path.parent.mkdir(parents=True, exist_ok=True)
+            cmd = np.zeros((n, 6, 7), dtype=np.float32)
+            cmd[..., 3] = 1.0
+            cmd[:, :, 0] = np.linspace(0.0, 0.5, n)[:, None]
+            cmd[:, 0, 2] = 0.78
+            table = pa.table(
+                {
+                    "obs.proprio": [[0.1] * 34 for _ in range(n)],
+                    "obs.meas_pelvis_pose_w": [
+                        [float(i) * 0.01, 0.0, 0.78, 1.0, 0.0, 0.0, 0.0]
+                        for i in range(n)
+                    ],
+                    "cmd.ref_kp_pose_w": [cmd[i].ravel().tolist() for i in range(n)],
+                    "cmd.hand_action": [[0.0, 0.5] for _ in range(n)],
+                    "task_index": [0] * n,
+                }
+            )
+            pq.write_table(table, parquet_path)
+
+            meta = {
+                "handler": "lambda0.data.domain_handler.sparse5:Sparse5EpisodeHandler",
+                "root_path": str(root),
+                "data_path": "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet",
+                "chunks_size": 1000,
+                "action_space": "robot_partymimic_sparse5",
+            }
+            item = {"episode_index": 0, "length": n}
+            state, action, sm, am = raw_episode(meta, item)
+            expected_rows = sparse5_valid_action_row_count(n)
+            self.assertEqual(state.shape, (n, 34))
+            self.assertEqual(action.shape, (expected_rows, 53))
+            self.assertTrue(sm.all())
+            self.assertTrue(am.all())
+            # First frame of chunk 0 must have exact 0.0 pelvis XY
+            np.testing.assert_allclose(action[0, :2], [0.0, 0.0], atol=1e-6)
+            self.assertAlmostEqual(float(action[0, 2]), 0.78, places=6)
+
+
+if __name__ == "__main__":
+    unittest.main()

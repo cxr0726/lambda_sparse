@@ -45,6 +45,21 @@ def raw_episode(meta, item):
         if state.shape != (item["length"], spec.proprio_dim) or action.shape != (item["length"], spec.action_dim):
             raise ValueError(f"Invalid HUMANO raw shape: {path} got {state.shape}/{action.shape}")
         return state, action, sm, am
+    if meta["handler"].endswith(":Sparse5EpisodeHandler"):
+        from lambda0.data.domain_handler.sparse5 import (
+            load_sparse5_anchored_rows,
+            sparse5_valid_action_row_count,
+        )
+        root = Path(meta["root_path"])
+        episode = int(item["episode_index"])
+        template = meta["data_path"]
+        path = root / template.format(episode_index=episode, episode_chunk=episode // int(meta.get("chunks_size", 1000)))
+        state, action, sm, am = load_sparse5_anchored_rows(path)
+        spec = get_action_space_spec(meta["action_space"])
+        expected_actions = sparse5_valid_action_row_count(int(item["length"]))
+        if state.shape != (int(item["length"]), spec.proprio_dim) or action.shape != (expected_actions, spec.action_dim):
+            raise ValueError(f"Invalid Sparse5 raw shape: {path} got {state.shape}/{action.shape}")
+        return state, action, sm, am
     root = Path(meta["root_path"])
     episode = int(item["episode_index"])
     template = meta["data_path"]
@@ -112,7 +127,13 @@ def _write_bundle(output, *, args, source, data, metas, groups, stage):
             raise ValueError("A statistics group cannot mix action spaces/coordinate contracts.")
         spec = get_action_space_spec(entries[0][0]["action_space"])
         state_rows = sum(int(item["length"]) for _, train, _ in entries for item in train)
-        action_rows = sum(int(item.get("action_length", item["length"])) for _, train, _ in entries for item in train)
+        action_rows = 0
+        for meta, train, _ in entries:
+            if meta["handler"].endswith(":Sparse5EpisodeHandler"):
+                from lambda0.data.domain_handler.sparse5 import sparse5_valid_action_row_count
+                action_rows += sum(sparse5_valid_action_row_count(int(item["length"])) for item in train)
+            else:
+                action_rows += sum(int(item.get("action_length", item["length"])) for item in train)
         rows = max(state_rows, action_rows)
         width = spec.proprio_dim + spec.action_dim
         with tempfile.TemporaryDirectory(prefix="stats-", dir=output) as scratch:
@@ -127,6 +148,9 @@ def _write_bundle(output, *, args, source, data, metas, groups, stage):
                         if meta["handler"].endswith(":CameraEpisodeHandler"):
                             state, action, sm, am, ct, at, _ = load_camera_episode(meta, item)
                             item["valid_sample_indices"] = camera_valid_observations(sm, am, ct, at)
+                        elif meta["handler"].endswith(":Sparse5EpisodeHandler"):
+                            state, action, sm, am = raw_episode(meta, item)
+                            item["valid_sample_indices"] = list(range(len(state)))
                         else:
                             state, action, sm, am = raw_episode(meta, item)
                             item["valid_sample_indices"] = valid_observations(sm, am)

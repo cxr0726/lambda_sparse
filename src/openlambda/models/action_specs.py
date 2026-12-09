@@ -158,6 +158,27 @@ ROBOT_G1_SIMPLE_SIM = ActionSpaceSpec(
     ),
 )
 
+ROBOT_PARTYMIMIC_SPARSE5 = ActionSpaceSpec(
+    id=6,
+    name="robot_partymimic_sparse5",
+    action_dim=53,
+    proprio_dim=34,
+    blocks=(
+        _block("pelvis_pos", 0, 3),
+        _block("pelvis_rot6d", 3, 9),
+        _block("head_rot6d", 9, 15),
+        _block("left_wrist_pos", 15, 18),
+        _block("left_wrist_rot6d", 18, 24),
+        _block("right_wrist_pos", 24, 27),
+        _block("right_wrist_rot6d", 27, 33),
+        _block("left_ankle_pos", 33, 36),
+        _block("left_ankle_rot6d", 36, 42),
+        _block("right_ankle_pos", 42, 45),
+        _block("right_ankle_rot6d", 45, 51),
+        _block("hand_action", 51, 53),
+    ),
+)
+
 
 ACTION_SPACE_SPECS: Dict[int, ActionSpaceSpec] = {
     spec.id: spec
@@ -168,6 +189,7 @@ ACTION_SPACE_SPECS: Dict[int, ActionSpaceSpec] = {
         ROBOT_G1_SIMPLE_SIM,
         HUMAN_FULLBODY_SONIC_HAND_STATE,
         ROBOT_SONIC_DEX3,
+        ROBOT_PARTYMIMIC_SPARSE5,
     )
 }
 ACTION_SPACE_NAME_TO_ID: Dict[str, int] = {
@@ -278,6 +300,7 @@ __all__ = [
     "ROBOT_SONIC_REVO2",
     "ROBOT_G1_SIMPLE_SIM",
     "ROBOT_SONIC_DEX3",
+    "ROBOT_PARTYMIMIC_SPARSE5",
     "get_action_space_spec",
     "action_space_config",
     "action_space_specs_from_config",
