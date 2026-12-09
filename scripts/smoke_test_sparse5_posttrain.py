@@ -108,6 +108,9 @@ def main() -> None:
     selected_ids = configure_trainable_action_spaces(
         model, tcfg.get("trainable_action_space_ids")
     )
+    if tcfg.get("freeze_vlm", False):
+        model.freeze_vlm_backbone()
+        assert not any(p.requires_grad for p in model.vlm.parameters())
     assert selected_ids == (6,), f"Expected trainable_action_space_ids=(6,), got {selected_ids}"
     spec6 = model.action_space.specs[6]
     assert spec6 == ROBOT_PARTYMIMIC_SPARSE5
