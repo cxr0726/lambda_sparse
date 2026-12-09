@@ -162,7 +162,7 @@ ROBOT_PARTYMIMIC_SPARSE5 = ActionSpaceSpec(
     id=6,
     name="robot_partymimic_sparse5",
     action_dim=53,
-    proprio_dim=34,
+    proprio_dim=46,
     blocks=(
         _block("pelvis_pos", 0, 3),
         _block("pelvis_rot6d", 3, 9),

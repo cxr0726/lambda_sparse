@@ -22,10 +22,47 @@ from ..video import decode
 ACTION_SPACE = "robot_partymimic_sparse5"
 COORDINATE_CONTRACT = "sparse5_chunk_xy_quotient_v1"
 NORMALIZATION_CONTRACT = "quantile_q01_q99_v1"
-PROPRIO_DIM = 34
+RAW_PROPRIO_DIM = 34
+HAND_Q_DIM = 14
+PROPRIO_DIM = 46
 ACTION_DIM = 53
 CHUNK_FRAMES = 50
 IMPEL_DIM = 6
+# PartyMimic stores Dex3 fingers in (thumb_0, thumb_1, thumb_2, index_0, index_1, middle_0, middle_1).
+# HUMANO (`id=5 robot_sonic_dex3`) stores observation.state fingers alphabetically:
+# (index_0, index_1, middle_0, middle_1, thumb_0, thumb_1, thumb_2).
+DEX3_TO_HUMANO_FINGER_ORDER = (3, 4, 5, 6, 0, 1, 2)
+
+
+def compose_humano46_proprio(
+    obs_proprio_34: np.ndarray, obs_hand_q_14: np.ndarray
+) -> np.ndarray:
+    """Compose exact 46D HUMANO (`id=5`) canonical G1+Dex3 proprio from 34D+14D columns.
+
+    Channel layout (matches HUMANO `observation.state` + `observation.projected_gravity`):
+      [ 0:22] left_leg(6), right_leg(6), waist(3), left_arm(7)
+      [22:29] left_hand(7): index_0, index_1, middle_0, middle_1, thumb_0, thumb_1, thumb_2
+      [29:36] right_arm(7)
+      [36:43] right_hand(7): index_0, index_1, middle_0, middle_1, thumb_0, thumb_1, thumb_2
+      [43:46] projected_gravity_b(3)
+    """
+    p34 = np.asarray(obs_proprio_34, dtype=np.float32)
+    hq = np.asarray(obs_hand_q_14, dtype=np.float32)
+    single = p34.ndim == 1
+    if single:
+        p34 = p34[None, :]
+        hq = hq[None, :]
+    if p34.ndim != 2 or p34.shape[1] != RAW_PROPRIO_DIM:
+        raise ValueError(f"Expected obs_proprio_34 with shape (N, {RAW_PROPRIO_DIM}), got {p34.shape}.")
+    if hq.ndim != 2 or hq.shape != (len(p34), HAND_Q_DIM):
+        raise ValueError(f"Expected obs_hand_q_14 with shape ({len(p34)}, {HAND_Q_DIM}), got {hq.shape}.")
+    lh_idx = list(DEX3_TO_HUMANO_FINGER_ORDER)
+    rh_idx = [7 + i for i in DEX3_TO_HUMANO_FINGER_ORDER]
+    out = np.concatenate(
+        (p34[:, 0:22], hq[:, lh_idx], p34[:, 22:29], hq[:, rh_idx], p34[:, 31:34]),
+        axis=1,
+    ).astype(np.float32, copy=False)
+    return out[0] if single else out
 
 
 def _quat_wxyz_to_matrix(quat: np.ndarray) -> np.ndarray:
@@ -118,7 +155,7 @@ def _list_col(column, width: int, name: str) -> np.ndarray:
 
 
 def load_sparse5_parquet(path: Path) -> dict[str, np.ndarray]:
-    """Load synchronized proprio, measured pelvis, world commands, IMPEL, and task_index."""
+    """Load synchronized 46D HUMANO-canonical proprio, measured pelvis, world commands, IMPEL, and task_index."""
     cols = [
         "obs.proprio",
         "obs.meas_pelvis_pose_w",
@@ -127,11 +164,31 @@ def load_sparse5_parquet(path: Path) -> dict[str, np.ndarray]:
         "task_index",
     ]
     schema_names = set(pq.read_schema(path).names)
-    optional = [c for c in ("label.impel_engagement", "meta.stage_id") if c in schema_names]
+    optional = [
+        c
+        for c in ("obs.hand_q", "label.impel_engagement", "meta.stage_id")
+        if c in schema_names
+    ]
     table = pq.read_table(path, columns=cols + optional, memory_map=True)
     n = len(table)
+    raw_proprio_arr = table["obs.proprio"].combine_chunks()
+    raw_width = raw_proprio_arr.values.to_numpy(zero_copy_only=False).size // max(n, 1)
+    if raw_width == PROPRIO_DIM:
+        proprio46 = _list_col(table["obs.proprio"], PROPRIO_DIM, "obs.proprio")
+    elif raw_width == RAW_PROPRIO_DIM:
+        if "obs.hand_q" not in optional:
+            raise ValueError(
+                f"{path} has 34D obs.proprio without obs.hand_q required to compose 46D HUMANO proprio."
+            )
+        p34 = _list_col(table["obs.proprio"], RAW_PROPRIO_DIM, "obs.proprio")
+        hq14 = _list_col(table["obs.hand_q"], HAND_Q_DIM, "obs.hand_q")
+        proprio46 = compose_humano46_proprio(p34, hq14)
+    else:
+        raise ValueError(
+            f"Unsupported obs.proprio width {raw_width} in {path}; expected {PROPRIO_DIM} or {RAW_PROPRIO_DIM}."
+        )
     out = {
-        "proprio": _list_col(table["obs.proprio"], PROPRIO_DIM, "obs.proprio"),
+        "proprio": proprio46,
         "meas_pelvis": _list_col(
             table["obs.meas_pelvis_pose_w"], 7, "obs.meas_pelvis_pose_w"
         ),
@@ -459,7 +516,10 @@ __all__ = [
     "COORDINATE_CONTRACT",
     "NORMALIZATION_CONTRACT",
     "PROPRIO_DIM",
+    "RAW_PROPRIO_DIM",
+    "DEX3_TO_HUMANO_FINGER_ORDER",
     "Sparse5EpisodeHandler",
+    "compose_humano46_proprio",
     "encode_sparse5_chunk",
     "load_sparse5_anchored_rows",
     "load_sparse5_parquet",

@@ -21,7 +21,7 @@ class Sparse5SupportTests(unittest.TestCase):
         self.assertEqual(spec, ROBOT_PARTYMIMIC_SPARSE5)
         self.assertEqual(get_action_space_spec(6), ROBOT_PARTYMIMIC_SPARSE5)
         self.assertEqual(spec.id, 6)
-        self.assertEqual(spec.proprio_dim, 34)
+        self.assertEqual(spec.proprio_dim, 46)
         self.assertEqual(spec.action_dim, 53)
         self.assertEqual(sum(b.width for b in spec.blocks), 53)
 
@@ -40,7 +40,7 @@ class Sparse5SupportTests(unittest.TestCase):
         self.assertEqual(added, (6,))
         self.assertIn("6", space.action_encoders)
         self.assertIn("6", space.action_decoders)
-        self.assertEqual(space.action_encoders["6"].in_features, 53 + 2 * 34 + 16)
+        self.assertEqual(space.action_encoders["6"].in_features, 53 + 2 * 46 + 16)
         self.assertEqual(space.action_decoders["6"].out_features, 53)
         torch.testing.assert_close(space.action_encoders["2"].weight, old_enc_w)
         torch.testing.assert_close(space.action_decoders["5"].weight, old_dec_w)
@@ -84,7 +84,14 @@ class Sparse5SupportTests(unittest.TestCase):
             cmd[:, 0, 2] = 0.78
             table = pa.table(
                 {
-                    "obs.proprio": [[0.1] * 34 for _ in range(n)],
+                    "obs.proprio": [
+                        [float(j) for j in range(29)] + [0.25, 0.75, -0.01, 0.04, -0.99]
+                        for _ in range(n)
+                    ],
+                    "obs.hand_q": [
+                        [100.0 + j for j in range(7)] + [200.0 + j for j in range(7)]
+                        for _ in range(n)
+                    ],
                     "obs.meas_pelvis_pose_w": [
                         [float(i) * 0.01, 0.0, 0.78, 1.0, 0.0, 0.0, 0.0]
                         for i in range(n)
@@ -106,7 +113,17 @@ class Sparse5SupportTests(unittest.TestCase):
             item = {"episode_index": 0, "length": n}
             state, action, sm, am = raw_episode(meta, item)
             expected_rows = sparse5_valid_action_row_count(n)
-            self.assertEqual(state.shape, (n, 34))
+            self.assertEqual(state.shape, (n, 46))
+            # Verify exact HUMANO kinematic-tree + alphabetical finger order
+            np.testing.assert_allclose(state[0, 0:22], np.arange(22, dtype=np.float32))
+            np.testing.assert_allclose(
+                state[0, 22:29], [103, 104, 105, 106, 100, 101, 102]
+            )
+            np.testing.assert_allclose(state[0, 29:36], np.arange(22, 29, dtype=np.float32))
+            np.testing.assert_allclose(
+                state[0, 36:43], [203, 204, 205, 206, 200, 201, 202]
+            )
+            np.testing.assert_allclose(state[0, 43:46], [-0.01, 0.04, -0.99], atol=1e-6)
             self.assertEqual(action.shape, (expected_rows, 53))
             self.assertTrue(sm.all())
             self.assertTrue(am.all())
