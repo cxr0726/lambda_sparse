@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""Persistent GPU inference worker for non-RTC Lambda0 Sparse5 (id=6, 46D/53D) closed-loop eval.
+
+Communicates with a MuJoCo simulator process over binary length-prefixed stdin/stdout pipes
+so `openlambda/.venv` (PyTorch + Qwen3.5 + FLA) and `PartyMimic/.venv` (MuJoCo + ONNX) stay
+completely isolated with <0.5 ms IPC overhead and zero TCP port conflicts.
+
+Wire protocol (both directions):
+  [4-byte big-endian uint32 header_len][UTF-8 JSON header][optional raw payload bytes]
+All diagnostic logging goes strictly to stderr.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import struct
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from lambda0.data.normalization import DatasetNormalizer
+from lambda0.models.action_specs import (
+    ACTION_SPACE_SPECS,
+    MAX_PROPRIO_DIM,
+    ROBOT_PARTYMIMIC_SPARSE5,
+)
+from lambda0.models.modeling_lambda0 import Lambda0
+from lambda0.models.processing_lambda0 import Lambda0Processor
+from lambda0.training.engine import resolve_dtype
+
+
+def _read_exact(stream, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            raise EOFError(f"Unexpected EOF after {len(buf)}/{n} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _read_packet(stream) -> tuple[dict[str, Any], bytes] | None:
+    raw_len = stream.read(4)
+    if not raw_len:
+        return None
+    if len(raw_len) < 4:
+        raise EOFError("Truncated packet length header")
+    (header_len,) = struct.unpack(">I", raw_len)
+    header = json.loads(_read_exact(stream, header_len).decode("utf-8"))
+    payload_len = int(header.get("payload_bytes", 0))
+    payload = _read_exact(stream, payload_len) if payload_len > 0 else b""
+    return header, payload
+
+
+def _write_packet(stream, header: dict[str, Any], payload: bytes = b"") -> None:
+    if payload:
+        header = {**header, "payload_bytes": len(payload)}
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    stream.write(struct.pack(">I", len(header_bytes)))
+    stream.write(header_bytes)
+    if payload:
+        stream.write(payload)
+    stream.flush()
+
+
+class _MockPolicy:
+    """Deterministic zero-action mock for fast CPU protocol/pipeline unit tests."""
+
+    def __init__(self, normalizer: DatasetNormalizer | None):
+        self.normalizer = normalizer
+
+    def predict(
+        self,
+        rgb: np.ndarray,
+        proprio46: np.ndarray,
+        instruction: str,
+        *,
+        ode_steps: int,
+        seed: int,
+    ) -> tuple[np.ndarray, float]:
+        t0 = time.perf_counter()
+        if self.normalizer is not None:
+            action = self.normalizer.denormalize_action(np.zeros((50, 53), dtype=np.float32))
+        else:
+            action = np.zeros((50, 53), dtype=np.float32)
+            # Valid identity 6D rotations (first two columns of I_3) + standing pelvis Z
+            action[:, 2] = 0.78
+            for off in (3, 9, 18, 27, 36, 45):
+                action[:, off + 0] = 1.0
+                action[:, off + 4] = 1.0
+            action[:, 17] = 0.75
+            action[:, 26] = 0.75
+            action[:, 35] = 0.05
+            action[:, 44] = 0.05
+        return action.astype(np.float32), (time.perf_counter() - t0) * 1000.0
+
+
+class _Lambda0Sparse5Policy:
+    """Synchronous non-RTC Lambda0 id=6 (46D dual-path proprio -> 50x53D) inference wrapper."""
+
+    def __init__(
+        self,
+        model_path: Path,
+        stats_path: Path,
+        *,
+        device: str,
+        dtype: str,
+        dataset_name: str | None = None,
+        require_fla: bool = False,
+    ):
+        from transformers.models.qwen3_5.modeling_qwen3_5 import is_fast_path_available
+
+        self.fla_fast_path = bool(is_fast_path_available)
+        if require_fla and not self.fla_fast_path:
+            raise RuntimeError(
+                "Requested --require-fast-linear-attention, but FLA/causal-conv1d fast path is unavailable."
+            )
+
+        stats_raw = json.loads(stats_path.read_text(encoding="utf-8"))
+        ds_name = dataset_name or str(stats_raw["dataset_name"])
+        self.normalizer = DatasetNormalizer(
+            stats_path,
+            ds_name,
+            expected_action_space=ROBOT_PARTYMIMIC_SPARSE5.name,
+            expected_coordinate_contract="sparse5_chunk_xy_quotient_v1",
+            expected_normalization_contract="quantile_q01_q99_v1",
+            action_dim=ROBOT_PARTYMIMIC_SPARSE5.action_dim,
+            proprio_dim=ROBOT_PARTYMIMIC_SPARSE5.proprio_dim,
+        )
+
+        self.device = torch.device(device)
+        torch_dtype = resolve_dtype(dtype)
+        if self.device.type == "cuda" and torch_dtype is None:
+            torch_dtype = torch.bfloat16
+
+        self.model = Lambda0.from_pretrained_or_vlm(
+            str(model_path),
+            dtype=torch_dtype,
+            low_cpu_mem_usage=True,
+            strict_checkpoint_loading=True,
+            action_space_specs=None,  # extends to include id=6 if loading midtrain-100k
+        )
+        if ROBOT_PARTYMIMIC_SPARSE5.id not in self.model.action_space.specs:
+            self.model.action_space.extend_specs(ACTION_SPACE_SPECS)
+            self.model.max_action_dim = self.model.action_space.max_action_dim
+            self.model.max_proprio_dim = self.model.action_space.max_proprio_dim
+
+        self.model = self.model.to(device=self.device)
+        self.model.eval()
+        self.processor = Lambda0Processor.from_pretrained(str(model_path))
+        self.max_proprio_dim = int(getattr(self.model, "max_proprio_dim", MAX_PROPRIO_DIM))
+        self.state_mode = str(self.model.config.state_conditioning_mode)
+        self.state_bins = int(self.model.config.state_discrete_bins)
+        self.action_space_id = torch.tensor(
+            [ROBOT_PARTYMIMIC_SPARSE5.id], dtype=torch.long, device=self.device
+        )
+        self.embodiment_id = torch.tensor([1], dtype=torch.long, device=self.device)
+        self.image_mask = torch.ones((1, 1), dtype=torch.bool)
+
+    @torch.no_grad()
+    def predict(
+        self,
+        rgb: np.ndarray,
+        proprio46: np.ndarray,
+        instruction: str,
+        *,
+        ode_steps: int,
+        seed: int,
+    ) -> tuple[np.ndarray, float]:
+        t0 = time.perf_counter()
+        if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8:
+            raise ValueError(f"Expected uint8 (H, W, 3) RGB frame, got {rgb.shape} {rgb.dtype}")
+        p46 = np.asarray(proprio46, dtype=np.float32).reshape(-1)
+        if p46.shape != (46,) or not np.isfinite(p46).all():
+            raise ValueError(f"Expected finite 46D HUMANO-order proprio, got {p46.shape}")
+
+        valid46 = np.ones(46, dtype=bool)
+        p46_norm = self.normalizer.normalize_proprio(p46, valid46)
+        proprio_pad = torch.zeros((1, self.max_proprio_dim), dtype=torch.float32)
+        proprio_pad[0, :46] = torch.from_numpy(p46_norm)
+        proprio_mask = torch.zeros((1, self.max_proprio_dim), dtype=torch.bool)
+        proprio_mask[0, :46] = True
+
+        # Exact CHW [0, 1] float32 image layout matching InfiniteDataReader -> Lambda0Processor
+        img_chw = torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1).float() / 255.0
+        mm = self.processor.prepare_batch(
+            [img_chw.unsqueeze(0)],
+            self.image_mask,
+            [instruction],
+            proprio=proprio_pad,
+            proprio_valid_mask=proprio_mask,
+            state_conditioning_mode=self.state_mode,
+            state_discrete_bins=self.state_bins,
+        )
+        gen_inputs = {
+            k: v.to(device=self.device, non_blocking=True)
+            for k, v in mm.items()
+            if isinstance(v, torch.Tensor)
+        }
+        gen_inputs["proprio"] = proprio_pad.to(device=self.device)
+        gen_inputs["proprio_valid_mask"] = proprio_mask.to(device=self.device)
+        gen_inputs["action_space_id"] = self.action_space_id
+        gen_inputs["embodiment_id"] = self.embodiment_id
+
+        gen = torch.Generator(device=self.device)
+        gen.manual_seed(int(seed))
+        autocast_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            if self.device.type == "cuda"
+            else torch.amp.autocast("cpu", enabled=False)
+        )
+        # Strictly synchronous non-RTC inference (action_prefix=None)
+        with autocast_ctx:
+            pred = self.model.generate_actions(
+                **gen_inputs,
+                steps=int(ode_steps),
+                num_samples=1,
+                generator=gen,
+            )
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        pred_norm = pred[0, :, :53].detach().float().cpu().numpy()
+        pred_phys = self.normalizer.denormalize_action(pred_norm).astype(np.float32)
+        return pred_phys, (time.perf_counter() - t0) * 1000.0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, default=None)
+    parser.add_argument("--stats", type=Path, default=None)
+    parser.add_argument("--dataset-name", type=str, default=None)
+    parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--dtype", type=str, default="auto")
+    parser.add_argument("--ode-steps", type=int, default=10)
+    parser.add_argument("--require-fast-linear-attention", action="store_true")
+    parser.add_argument("--mock-policy", action="store_true")
+    args = parser.parse_args()
+
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout.buffer
+
+    if args.mock_policy:
+        norm = None
+        if args.stats is not None and args.stats.is_file():
+            raw = json.loads(args.stats.read_text(encoding="utf-8"))
+            norm = DatasetNormalizer(
+                args.stats,
+                args.dataset_name or str(raw["dataset_name"]),
+                expected_action_space=ROBOT_PARTYMIMIC_SPARSE5.name,
+                expected_coordinate_contract="sparse5_chunk_xy_quotient_v1",
+                expected_normalization_contract="quantile_q01_q99_v1",
+                action_dim=53,
+                proprio_dim=46,
+            )
+        policy = _MockPolicy(norm)
+        ready = {
+            "status": "ready",
+            "mock": True,
+            "fla_fast_path": False,
+            "device": "cpu",
+            "state_conditioning_mode": "discrete_vlm",
+            "state_discrete_bins": 256,
+            "proprio_dim": 46,
+            "action_dim": 53,
+            "dual_path_id6": True,
+            "rtc": False,
+            "vram_gb": 0.0,
+        }
+    else:
+        if args.model is None or args.stats is None:
+            raise SystemExit("--model and --stats are required unless --mock-policy is set.")
+        policy = _Lambda0Sparse5Policy(
+            args.model.resolve(),
+            args.stats.resolve(),
+            device=args.device,
+            dtype=args.dtype,
+            dataset_name=args.dataset_name,
+            require_fla=args.require_fast_linear_attention,
+        )
+        # Warm up Triton/FLA kernels once before reporting ready so eval latency reflects steady-state.
+        if policy.device.type == "cuda":
+            warm_rgb = np.zeros((360, 640, 3), dtype=np.uint8)
+            warm_p46 = np.zeros(46, dtype=np.float32)
+            warm_p46[45] = -1.0
+            policy.predict(
+                warm_rgb,
+                warm_p46,
+                "put the basket from the ground onto the table, then put the apple on the table into the basket",
+                ode_steps=2,
+                seed=0,
+            )
+            torch.cuda.reset_peak_memory_stats(policy.device)
+        vram_gb = (
+            round(torch.cuda.memory_allocated(policy.device) / (1024**3), 3)
+            if policy.device.type == "cuda"
+            else 0.0
+        )
+        ready = {
+            "status": "ready",
+            "mock": False,
+            "model": str(args.model.resolve()),
+            "stats": str(args.stats.resolve()),
+            "fla_fast_path": policy.fla_fast_path,
+            "device": str(policy.device),
+            "state_conditioning_mode": policy.state_mode,
+            "state_discrete_bins": policy.state_bins,
+            "proprio_dim": 46,
+            "action_dim": 53,
+            "dual_path_id6": True,
+            "rtc": False,
+            "vram_gb": vram_gb,
+        }
+
+    _write_packet(stdout, ready)
+
+    while True:
+        pkt = _read_packet(stdin)
+        if pkt is None:
+            break
+        header, payload = pkt
+        cmd = header.get("cmd")
+        if cmd == "shutdown":
+            _write_packet(stdout, {"status": "bye"})
+            break
+        if cmd == "predict":
+            h = int(header["height"])
+            w = int(header["width"])
+            rgb = np.frombuffer(payload, dtype=np.uint8).reshape(h, w, 3)
+            p46 = np.asarray(header["proprio46"], dtype=np.float32)
+            instruction = str(header["instruction"])
+            ode_steps = int(header.get("ode_steps", args.ode_steps))
+            seed = int(header.get("seed", 0))
+            action_50x53, infer_ms = policy.predict(
+                rgb, p46, instruction, ode_steps=ode_steps, seed=seed
+            )
+            vram_gb = (
+                round(torch.cuda.max_memory_allocated(policy.device) / (1024**3), 3)
+                if not args.mock_policy and policy.device.type == "cuda"
+                else 0.0
+            )
+            _write_packet(
+                stdout,
+                {
+                    "status": "ok",
+                    "infer_ms": round(infer_ms, 2),
+                    "vram_gb": vram_gb,
+                    "shape": [50, 53],
+                },
+                payload=np.ascontiguousarray(action_50x53, dtype=np.float32).tobytes(),
+            )
+        else:
+            _write_packet(stdout, {"status": "error", "message": f"Unknown cmd: {cmd}"})
+
+
+if __name__ == "__main__":
+    main()
