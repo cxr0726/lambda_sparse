@@ -145,7 +145,8 @@ def validate_settings(settings):
     if settings["min_lr_ratio"] > 1:
         raise ValueError("min_lr_ratio must be <= 1.")
     for key in ("gradient_checkpointing", "action_expert_gradient_checkpointing", "require_fast_linear_attention",
-                "fused_optimizer", "ddp_find_unused_parameters", "allow_world_size_change", "deterministic"):
+                "fused_optimizer", "ddp_find_unused_parameters", "allow_world_size_change", "deterministic",
+                "freeze_vlm", "spatial_image_aug"):
         if key in settings and not isinstance(settings[key], bool):
             raise ValueError(f"training.{key} must be a JSON boolean.")
     betas = settings["betas"]
@@ -184,7 +185,7 @@ def resolve_experiment(cli):
     settings = profile["training"]
     overrides = config.get("training", {})
     # Algorithmic contracts remain fixed; optimizer/system knobs are explicit.
-    allowed_overrides = {"image_max_pixels", "learning_rate", "vlm_lr_coef", "conditioning_lr_coef", "weight_decay", "betas",
+    allowed_overrides = {"image_max_pixels", "spatial_image_aug", "learning_rate", "vlm_lr_coef", "conditioning_lr_coef", "weight_decay", "betas",
                          "max_grad_norm", "iters", "warmup_steps", "new_module_warmup_steps", "min_lr_ratio", "ema_decay",
                          "freeze_vlm",
                          "validation_interval", "validation_samples_per_episode", "validation_max_batches",

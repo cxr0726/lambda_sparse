@@ -68,6 +68,7 @@ class InfiniteDataReader(IterableDataset):
         num_shards: int = 1,
         data_root: str | None = None,
         image_max_pixels: int | None = None,
+        spatial_image_aug: bool = True,
     ):
         self.num_views = num_views
         self.training = training
@@ -142,8 +143,18 @@ class InfiniteDataReader(IterableDataset):
             self.metas[dataset_name]["sample_weight"] = weight
         self.sampler = HierarchicalSampler(self.metas, sampling_plan)
 
-        self.image_aug = ImageAugmentation(training=self.training, max_pixels=image_max_pixels)
-        logger.info("Image augmentation: %s", "pi05-style" if self.training else "disabled (validation)")
+        self.image_aug = ImageAugmentation(
+            training=self.training,
+            max_pixels=image_max_pixels,
+            spatial_aug=spatial_image_aug,
+        )
+        if not self.training:
+            aug_desc = "disabled (validation)"
+        elif spatial_image_aug:
+            aug_desc = "pi05-style (crop+rot+color)"
+        else:
+            aug_desc = "color-only (spatial crop/rotation disabled)"
+        logger.info("Image augmentation: %s", aug_desc)
 
     def _register_meta(self, meta: dict, source: str) -> None:
         required = {

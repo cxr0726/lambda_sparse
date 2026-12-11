@@ -66,6 +66,15 @@ def get_args_parser():
     parser = argparse.ArgumentParser("Lambda0 Training", add_help=False)
     parser.add_argument("--image_max_pixels", type=int, default=None)
     parser.add_argument(
+        "--spatial_image_aug",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Apply RandomCrop(0.95) and RandomRotation(5 deg) to non-wrist views "
+            "during training; disable for single-camera precision grasping."
+        ),
+    )
+    parser.add_argument(
         "--models",
         type=str,
         required=True,
@@ -1209,6 +1218,7 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
         num_shards=accelerator.num_processes,
         data_root=args.data_root,
         image_max_pixels=getattr(args, "image_max_pixels", None),
+        spatial_image_aug=getattr(args, "spatial_image_aug", True),
     )
     validation_metas = parse_validation_metas(args.validation_metas_path)
     validation_dataloaders = {
