@@ -155,6 +155,59 @@ class Sparse5SupportTests(unittest.TestCase):
         torch.testing.assert_close(enc_p[1], proprio[1])
         torch.testing.assert_close(enc_m[1], mask[1])
 
+    def test_spatial_image_aug_disabled_preserves_geometry(self):
+        from PIL import Image
+        from lambda0.data.image_augmentation import ImageAugmentation
+
+        # Single high-contrast red dot on black background: spatial_aug=False must never shift its coordinates.
+        arr = np.zeros((180, 320, 3), dtype=np.uint8)
+        arr[100:110, 200:210, 0] = 255
+        img = Image.fromarray(arr)
+
+        aug = ImageAugmentation(training=True, spatial_aug=False)
+        torch.manual_seed(0)
+        for _ in range(10):
+            out = aug(img, camera_name="main")
+            self.assertEqual(tuple(out.shape), (3, 180, 320))
+            # Background outside the exact [100:110, 200:210] box must stay spatially uniform
+            # (ColorJitter may shift uniform black slightly via contrast, but must never move/rotate edges).
+            bg_mask = torch.ones((180, 320), dtype=torch.bool)
+            bg_mask[100:110, 200:210] = False
+            bg_r = out[0][bg_mask]
+            self.assertLess(float((bg_r.max() - bg_r.min()).item()), 1e-5)
+            box_r = out[0, 100:110, 200:210]
+            self.assertLess(float((box_r.max() - box_r.min()).item()), 1e-5)
+            self.assertGreater(float((box_r.mean() - bg_r.mean()).item()), 0.05)
+
+    def test_l9_fullft_config_contract(self):
+        import json
+        from lambda0.training.runner import batch_layout, validate_settings
+
+        cfg_path = (
+            Path(__file__).resolve().parents[1]
+            / "configs/lambda0/posttrain/partymimic_l9/sparse5_midtrain100k_fullft.train.json"
+        )
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["stage"], "posttrain")
+        self.assertEqual(cfg["initialization"], "midtrain")
+        self.assertTrue(cfg["model"].endswith("lambda0-midtrain-100k"))
+        self.assertTrue(cfg["data"].endswith("l9_v2_stage3_bundle"))
+        self.assertTrue(cfg["output"].endswith("l9_v2_ep2_sparse5_posttrain_fullft"))
+        self.assertEqual(
+            batch_layout(cfg["global_batch_size"], cfg["batch_size"], world_size=1),
+            cfg["gradient_accumulation_steps"],
+        )
+        t = cfg["training"]
+        self.assertEqual(t["iters"], 20000)
+        self.assertEqual(t["save_interval"], 5000)
+        self.assertFalse(t["freeze_vlm"])
+        self.assertAlmostEqual(t["vlm_lr_coef"], 0.1)
+        self.assertEqual(t["warmup_steps"], 500)
+        self.assertFalse(t["spatial_image_aug"])
+        self.assertTrue(t["gradient_checkpointing"])
+        self.assertTrue(t["action_expert_gradient_checkpointing"])
+        validate_settings(t)
+
 
 if __name__ == "__main__":
     unittest.main()

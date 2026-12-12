@@ -46,6 +46,7 @@ def create_dataloader(
     num_shards: int = 1,
     data_root: str | None = None,
     image_max_pixels: int | None = None,
+    spatial_image_aug: bool = True,
 ):
     from .dataset import InfiniteDataReader
     from .heterogeneous_collator import HeterogeneousActionCollator
@@ -64,6 +65,7 @@ def create_dataloader(
             num_shards=num_shards,
             data_root=data_root,
             image_max_pixels=image_max_pixels,
+            spatial_image_aug=spatial_image_aug,
         ),
         batch_size=batch_size,
         num_workers=num_workers,
