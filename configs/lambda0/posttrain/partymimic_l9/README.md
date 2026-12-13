@@ -12,7 +12,7 @@ config=configs/lambda0/posttrain/partymimic_l9/sparse5_midtrain100k_freezevlm_p1
 .venv/bin/lambda0 train --config "$config"
 ```
 
-- 单卡默认每批 2 条，累积 16 次，每次更新共 32 条。动作专家开启梯度检查点。显存充足时可加 `--batch-size 4 --gradient-accumulation-steps 8`。多卡时需保证卡数、每批样本数和累积次数的乘积为 32。
+- 单卡默认每批 8 条，累积 4 次，每次更新共 32 条。VLM 和动作专家均关闭梯度检查点，与 [冻结 VLM 基线](sparse5_midtrain100k.train.json) 一致。多卡时需保证卡数、每批样本数和累积次数的乘积为 32。
 - 输出到 `outputs/l9_v2_p1a_sparse5_posttrain_freeze_vlm`，每 10,000 步保存一次，自动续训。实测含训练状态的单个检查点约 9.6 GiB，四份约 38 GiB。对照实验请用独立的 `--output`，避免续训上一组权重。
 - 无需重新执行 `prepare`。沿用按母布局划分的 197 条训练数据和 3 条验证数据。完整轨迹与操作片段使用训练集合并计算的同一套归一化统计量。
 
