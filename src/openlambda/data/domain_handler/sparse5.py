@@ -154,6 +154,44 @@ def _list_col(column, width: int, name: str) -> np.ndarray:
     return matrix
 
 
+def _parquet_path(meta, episode_index: int) -> Path:
+    return Path(meta["root_path"]) / meta["data_path"].format(
+        episode_chunk=episode_index // int(meta.get("chunks_size", 1000)),
+        episode_index=episode_index,
+    )
+
+
+def l9_training_windows(meta, item) -> tuple[range, range]:
+    """Return pre-close and repeated terminal command starts, in episode-local ticks."""
+    path = _parquet_path(meta, int(item["episode_index"]))
+    table = pq.read_table(
+        path, columns=["meta.stage_id", "cmd.hand_action", "cmd.ref_kp_pose_w"],
+        memory_map=True, use_threads=False,
+    )
+    n = len(table)
+    if n != int(item["length"]) or not n or table["meta.stage_id"].null_count:
+        raise ValueError(f"Invalid L-9 stage timeline or episode length in {path}.")
+    stage = table["meta.stage_id"].to_numpy()
+    hands = _list_col(table["cmd.hand_action"], 2, "cmd.hand_action")
+    poses = _list_col(table["cmd.ref_kp_pose_w"], 42, "cmd.ref_kp_pose_w")
+
+    # Stage 4 also includes lifting, carrying and reopening. P1-A can start in stage 4.
+    apple = np.flatnonzero(stage == 4)
+    if apple.size and apple[-1] - apple[0] + 1 != apple.size:
+        raise ValueError(f"Discontinuous L-9 apple stage in {path}.")
+    closed = apple[hands[apple, 1] >= 0.5]
+    reach = range(int(apple[0]), int(closed[0])) if closed.size else range(0)
+
+    # Keep the first occurrence of the final command and every recovery movement.
+    repeated = (
+        (stage[1:] == 5) & (stage[:-1] == 5)
+        & np.all(hands[1:] == hands[:-1], axis=1)
+        & np.all(poses[1:] == poses[:-1], axis=1)
+    )
+    changes = np.flatnonzero(~repeated)
+    return reach, range(int(changes[-1]) + 2 if changes.size else 1, n)
+
+
 def load_sparse5_parquet(path: Path) -> dict[str, np.ndarray]:
     """Load synchronized 46D HUMANO-canonical proprio, measured pelvis, world commands, IMPEL, and task_index."""
     cols = [
@@ -301,10 +339,7 @@ class Sparse5EpisodeHandler(DomainHandler):
         item = self._episode_entry(traj_idx)
         episode_index = int(item["episode_index"])
         chunk = episode_index // int(self.meta.get("chunks_size", 1000))
-        parquet_path = self.root / self.meta["data_path"].format(
-            episode_chunk=chunk,
-            episode_index=episode_index,
-        )
+        parquet_path = _parquet_path(self.meta, episode_index)
         video_path = self.root / self.meta["video_path"].format(
             episode_chunk=chunk,
             episode_index=episode_index,
