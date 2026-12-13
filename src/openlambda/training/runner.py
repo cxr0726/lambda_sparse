@@ -7,6 +7,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from ..runtime.paths import model_reference, resolve_path
+from .sparse5 import configure_sparse5_training, validate_sparse5_settings
 
 
 def batch_layout(global_batch, micro_batch, world_size):
@@ -127,6 +128,7 @@ def resolve_pretrain(cli, config, cfg_path):
 
 def validate_settings(settings):
     """Fail on malformed JSON before allocating the model."""
+    validate_sparse5_settings(settings)
     for key in ("image_max_pixels", "iters", "save_interval", "log_interval", "validation_interval", "num_domains",
                 "validation_samples_per_episode", "validation_action_chunk_steps"):
         if key in settings:
@@ -187,7 +189,7 @@ def resolve_experiment(cli):
     # Algorithmic contracts remain fixed; optimizer/system knobs are explicit.
     allowed_overrides = {"image_max_pixels", "spatial_image_aug", "learning_rate", "vlm_lr_coef", "conditioning_lr_coef", "weight_decay", "betas",
                          "max_grad_norm", "iters", "warmup_steps", "new_module_warmup_steps", "min_lr_ratio", "ema_decay",
-                         "freeze_vlm",
+                         "freeze_vlm", "proprio_augmentation", "sparse5_static_tail_weight",
                          "validation_interval", "validation_samples_per_episode", "validation_max_batches",
                          "validation_action_chunk_steps", "save_interval", "log_interval", "num_workers",
                          "gradient_checkpointing", "action_expert_gradient_checkpointing", "mixed_precision",
@@ -307,6 +309,16 @@ def main(argv=None):
     cli = parser.parse_args(argv)
     resolved = resolve_experiment(cli)
     if cli.check_only:
+        settings = resolved["training"]
+        if "proprio_augmentation" in settings or "sparse5_static_tail_weight" in settings:
+            from ..data.dataset import InfiniteDataReader
+            reader = InfiniteDataReader(
+                settings["train_metas_path"], data_root=settings["data_root"],
+                sampling_plan=json.loads(settings["sampling_plan_json"]),
+            )
+            sparse5 = configure_sparse5_training(reader, settings)
+            if sparse5 is not None:
+                resolved["sparse5_sampling"] = sparse5.summary
         print(json.dumps(resolved, indent=2))
         return
     if resolved["stage"] == "pretrain":

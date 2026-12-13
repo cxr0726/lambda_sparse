@@ -106,6 +106,31 @@ class HierarchicalSampler:
         self.groups = self._compile(metas, plan)
         self.group_weights = tuple(group.weight for group in self.groups)
 
+    def reweight_frame_tails(
+        self, starts: Mapping[tuple[str, int], int], weight: float,
+    ) -> None:
+        """Scale per-frame mass for selected suffixes, preserving the prepared indices."""
+        if self.strategy != "frame_uniform" or not 0 <= weight <= 1:
+            raise ValueError("Tail weighting requires frame_uniform and weight in [0,1].")
+        if weight == 1:
+            return
+        leaves, weights = [], []
+        for name, index, valid in self.frame_leaves:
+            start = starts.get((name, index))
+            if start is None:
+                leaves.append((name, index, valid))
+                weights.append(len(valid))
+                continue
+            active = [t for t in valid if t < start]
+            tail = [t for t in valid if t >= start]
+            for indices, scale in ((active, 1.0), (tail, weight)):
+                if indices and scale:
+                    leaves.append((name, index, indices))
+                    weights.append(len(indices) * scale)
+        if not leaves:
+            raise ValueError("Tail weighting removed all valid observation frames.")
+        self.frame_leaves, self.frame_weights = leaves, weights
+
     @property
     def uses_epoch_sampling(self) -> bool:
         return self.strategy == "hierarchical_epoch"

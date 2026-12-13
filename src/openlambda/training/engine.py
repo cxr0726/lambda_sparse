@@ -22,6 +22,7 @@ from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 from packaging.version import Version
 
 from lambda0.data import create_dataloader
+from lambda0.training.sparse5 import configure_sparse5_training
 from lambda0.models import ACTION_CHUNK_SIZE, Lambda0, Lambda0Processor
 from lambda0.models.state_conditioning import (
     DEFAULT_STATE_DISCRETE_BINS,
@@ -590,7 +591,7 @@ def update_group_lrs(optimizer, step, args) -> None:
         set_group_lr(optimizer, name, learning_rate)
 
 
-def prepare_inputs(batch, processor, device, policy):
+def prepare_inputs(batch, processor, device, policy, *, sparse5_training=None):
     batch = dict(batch)
     batch.pop("dataset_id", None)
     language_instruction = batch.pop("language_instruction")
@@ -606,6 +607,9 @@ def prepare_inputs(batch, processor, device, policy):
         state_discrete_bins=policy.config.state_discrete_bins,
     )
     inputs = {**batch, **multimodal_inputs}
+    # The VLM already received the clean state. Only change continuous expert inputs.
+    if sparse5_training is not None and policy.training:
+        inputs["proprio"] = sparse5_training.augment_proprio(batch)
     return {
         key: value.to(device=device, non_blocking=True)
         for key, value in inputs.items()
@@ -1220,6 +1224,9 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
         image_max_pixels=getattr(args, "image_max_pixels", None),
         spatial_image_aug=getattr(args, "spatial_image_aug", True),
     )
+    sparse5_training = configure_sparse5_training(train_dataloader.dataset, vars(args))
+    if sparse5_training is not None:
+        logger.info("Sparse5 train sampling: %s", sparse5_training.summary)
     validation_metas = parse_validation_metas(args.validation_metas_path)
     validation_dataloaders = {
         name: create_dataloader(
@@ -1543,6 +1550,7 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
                 processor,
                 accelerator.device,
                 policy,
+                sparse5_training=sparse5_training,
             )
             trace_training_phase(
                 accelerator,
