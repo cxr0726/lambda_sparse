@@ -33,3 +33,16 @@ config=configs/lambda0/posttrain/partymimic_l9/sparse5_midtrain100k_freezevlm_p1
 | 苹果伸手和预抓取起点 | 17.07% | 17.87% |
 
 按新分布约 2.68% 的全部训练观测会被扰动。设置主要针对伸手时对本体姿态的依赖。数据和训练流程检查无法预测闭环成功率。建议保持数据、训练步数和尾段权重相同，以关闭扰动的配置为对照，分开比较到桌、抬果、重复闭手、投递和末段站稳。
+
+## 保存检查点后同步运行 MuJoCo
+
+这份配置默认开启 `training.l9_checkpoint_eval`。训练机使用本仓库的 `dev` 和 [PartyMimic 的 remote_deploy 部署说明](https://github.com/cxr0726/partymimic_sparse/blob/remote_deploy/docs/l9_checkpoint_eval.md)。先按该说明解包运行资产并预检 EGL、Sparse5 和 75 个起点。两个仓库建议同级，模拟器目录名为 `PartyMimic`，也可设置 `L9_PARTYMIMIC_ROOT`。两套 Python 环境相互独立。
+
+每次保存完成，训练同步等待 50 条完整训练布局和 25 条放篮后 P1-A 训练片段闭环评估，再继续原有验证和训练。抽样固定种子 297，全部检查点复用同一组和顺序。P1-A 每个母布局只随机选一个变体，从真实首帧接管，不执行示范后缀。训练集的分组成功率只用于跟踪拟合和执行，独立验证仍按原有流程运行。
+
+```bash
+out=outputs/l9_v2_p1a_sparse5_posttrain_freeze_vlm
+tail -F "$out/vla_eval/eval.log"
+```
+
+逐局日志实时追加，分组统计写入 `vla_eval/ckpt-*/summary.json`。评估进程额外占用推理显存，默认使用主进程所在 GPU，可设置 `L9_EVAL_DEVICE`。异常或两小时超时会标记未完成并继续训练，检查 `vla_eval/ckpt-*/runner.log`。恢复同一检查点时会跳过已完成局。只想训练时，在训练命令加 `--no-l9-checkpoint-eval`。

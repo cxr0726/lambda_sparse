@@ -48,6 +48,7 @@
     "validation_max_batches": 0,
     "validation_action_chunk_steps": 10,
     "save_interval": 10000,
+    "l9_checkpoint_eval": true,
     "log_interval": 10,
     "gradient_checkpointing": false,
     "action_expert_gradient_checkpointing": false,

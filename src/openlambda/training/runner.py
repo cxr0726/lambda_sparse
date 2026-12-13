@@ -148,7 +148,7 @@ def validate_settings(settings):
         raise ValueError("min_lr_ratio must be <= 1.")
     for key in ("gradient_checkpointing", "action_expert_gradient_checkpointing", "require_fast_linear_attention",
                 "fused_optimizer", "ddp_find_unused_parameters", "allow_world_size_change", "deterministic",
-                "freeze_vlm", "spatial_image_aug"):
+                "freeze_vlm", "spatial_image_aug", "l9_checkpoint_eval"):
         if key in settings and not isinstance(settings[key], bool):
             raise ValueError(f"training.{key} must be a JSON boolean.")
     betas = settings["betas"]
@@ -189,7 +189,7 @@ def resolve_experiment(cli):
     # Algorithmic contracts remain fixed; optimizer/system knobs are explicit.
     allowed_overrides = {"image_max_pixels", "spatial_image_aug", "learning_rate", "vlm_lr_coef", "conditioning_lr_coef", "weight_decay", "betas",
                          "max_grad_norm", "iters", "warmup_steps", "new_module_warmup_steps", "min_lr_ratio", "ema_decay",
-                         "freeze_vlm", "proprio_augmentation", "sparse5_static_tail_weight",
+                         "freeze_vlm", "proprio_augmentation", "sparse5_static_tail_weight", "l9_checkpoint_eval",
                          "validation_interval", "validation_samples_per_episode", "validation_max_batches",
                          "validation_action_chunk_steps", "save_interval", "log_interval", "num_workers",
                          "gradient_checkpointing", "action_expert_gradient_checkpointing", "mixed_precision",
@@ -231,6 +231,10 @@ def resolve_experiment(cli):
     rtc = option("rtc", True)
     if not isinstance(rtc, bool):
         raise ValueError("rtc must be a JSON boolean.")
+    if getattr(cli, "l9_checkpoint_eval", None) is not None:
+        settings["l9_checkpoint_eval"] = cli.l9_checkpoint_eval
+    if settings.get("l9_checkpoint_eval") and (stage != "posttrain" or rtc or settings.get("trainable_action_space_ids") != [6]):
+        raise ValueError("L-9 checkpoint evaluation needs non-RTC Sparse5 posttraining (id 6).")
     settings["rtc_max_delay"] = 8 if rtc else 0
     validate_settings(settings)
     data, data_root, output = path_option("data"), path_option("data_root"), path_option("output")
@@ -302,6 +306,8 @@ def main(argv=None):
         parser.add_argument("--" + name)
     for name in ("batch-size", "global-batch-size", "gradient-accumulation-steps", "seed", "num-workers"):
         parser.add_argument("--" + name, type=int)
+    parser.add_argument("--l9-checkpoint-eval", action=argparse.BooleanOptionalAction, default=None,
+                        help="Run 50 full + 25 P1-A train rollouts synchronously after each save.")
     parser.add_argument("--rtc", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--prediction-type", choices=("x0", "velocity"))
     parser.add_argument("--initialization", choices=("vlm", "midtrain", "auto"))

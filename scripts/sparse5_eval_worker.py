@@ -187,7 +187,7 @@ class _Lambda0Sparse5Policy:
         proprio_mask[0, :46] = True
 
         # Exact CHW [0, 1] float32 image layout matching InfiniteDataReader -> Lambda0Processor
-        img_chw = torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1).float() / 255.0
+        img_chw = torch.from_numpy(rgb.copy(order="C")).permute(2, 0, 1).float() / 255.0
         mm = self.processor.prepare_batch(
             [img_chw.unsqueeze(0)],
             self.image_mask,

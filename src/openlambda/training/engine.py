@@ -11,17 +11,20 @@ import shutil
 import sys
 import time
 from contextlib import nullcontext
+from datetime import timedelta
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.backends.cudnn as cudnn
 from accelerate import Accelerator, DistributedDataParallelKwargs
+from accelerate.utils import InitProcessGroupKwargs
 from torch.optim import AdamW
 from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 from packaging.version import Version
 
 from lambda0.data import create_dataloader
+from lambda0.training.l9_eval import EVAL_TIMEOUT, evaluate_saved_checkpoint
 from lambda0.training.sparse5 import configure_sparse5_training
 from lambda0.models import ACTION_CHUNK_SIZE, Lambda0, Lambda0Processor
 from lambda0.models.state_conditioning import (
@@ -1176,11 +1179,15 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
         static_graph=args.ddp_static_graph,
     )
     report_to = tuple(dict.fromkeys(args.report_to))
+    l9_checkpoint_eval = getattr(args, "l9_checkpoint_eval", False)
+    handlers = [ddp_kwargs]
+    if l9_checkpoint_eval:
+        handlers.append(InitProcessGroupKwargs(timeout=timedelta(seconds=EVAL_TIMEOUT + 600)))
     accelerator = Accelerator(
         log_with=report_to,
         project_dir=output_dir,
         mixed_precision=args.mixed_precision,
-        kwargs_handlers=[ddp_kwargs],
+        kwargs_handlers=handlers,
     )
     project_name = args.wandb_project if "wandb" in report_to else tracker_name
     accelerator.init_trackers(
@@ -1282,6 +1289,9 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
             resume_checkpoint,
             global_step,
         )
+        if l9_checkpoint_eval:
+            # Incomplete evaluations resume at the first missing episode.
+            evaluate_saved_checkpoint(accelerator, resume_checkpoint, output_dir, logger)
         if (
             validation_dataloaders
             and global_step < args.iters
@@ -1694,7 +1704,7 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
         global_step += 1
         should_save = global_step == args.iters or global_step % args.save_interval == 0
         if should_save:
-            save_training_checkpoint(
+            checkpoint = save_training_checkpoint(
                 accelerator,
                 model,
                 ema_model,
@@ -1704,6 +1714,10 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
                 args,
                 logger,
             )
+            if l9_checkpoint_eval:
+                start_eval = time.time()
+                evaluate_saved_checkpoint(accelerator, checkpoint, output_dir, logger)
+                last_log_time += time.time() - start_eval
         should_validate = bool(validation_dataloaders) and (
             global_step == args.iters
             or global_step % args.validation_interval == 0
