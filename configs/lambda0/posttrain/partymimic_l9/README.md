@@ -1,8 +1,35 @@
-# L-9 冻结 VLM 的 P1-A 训练
+# L-9 P1-A 训练
 
-[新配置](sparse5_midtrain100k_freezevlm_p1a.train.json) 从原始 `lambda0-midtrain-100k` 权重开始，训练动作专家和 Sparse5 动作头 40,000 步。学习率为 `1e-4`，开启 95% 随机裁切、±5° 旋转和颜色增强。保留 50 帧预测、4 份流噪声和非 RTC 训练。
+## 冻结 ViT，语言主干 LoRA，最多 30k 步
 
-## 启动
+[r32 配置](sparse5_midtrain100k_lora_r32_p1a.train.json) 和 [r16 对照](sparse5_midtrain100k_lora_p1a.train.json) 从原始 `lambda0-midtrain-100k` 开始。单卡每批 4 条，累积 8 次，有效批量 32。沿用 P1-A 全量 20k 实验的种子 297、197 条训练数据、全局均匀帧采样、颜色增强和 4 份流噪声。关闭空间裁切、旋转、本体扰动和 RTC。VLM 梯度检查点关闭，动作专家梯度检查点开启。
+
+```bash
+config=configs/lambda0/posttrain/partymimic_l9/sparse5_midtrain100k_lora_r32_p1a.train.json
+.venv/bin/lambda0 train --config "$config" --check-only
+.venv/bin/lambda0 train --config "$config"
+```
+
+从仓库根目录执行，两条命令可以同时加 `--batch-size 1 --gradient-accumulation-steps 32` 降低单卡显存需求。r32 检查点和日志写入 `outputs/l9_v2_p1a_sparse5_posttrain_lora_r32`。沿用下文的 50 条完整轨迹和 25 条 P1-A 同步评估，每 5,000 步保存和评估一次。30k 余弦日程下，第 20k 步的 LoRA 学习率约为 `2.65e-5`，到 30k 降到 `1e-6`。对照旧 20k 实验时要计入日程的变化。
+
+| 组件 | 更新方式 | 可训练参数 | 峰值学习率 | 预热步数 |
+| --- | --- | ---: | ---: | ---: |
+| 视觉主干 ViT | 冻结并保持 eval 模式 | 0 | — | — |
+| `visual.merger` | 全量更新 | 25,174,016 | `1e-5` | 500 |
+| 语言主干 | 全部 186 个 Linear 的 LoRA，r=32、alpha=64 | 33,638,400 | `1e-4` | 500 |
+| 动作专家、条件参数、动作空间 6 的编解码器 | 全量更新 | 174,363,981 | `1e-4` | 100 |
+
+- `training.vlm_lora` 启用分模块训练。保留 `freeze_vlm=false`，否则整个 VLM 前向会禁用梯度。原始语言主干的权重、嵌入、归一化和卷积均冻结。适配器保留 FP32 参数，混合精度计算。配置中的 `lr_coef` 只控制适配器，`vlm_lr_coef` 控制全量更新的 merger。将 `merger` 改为 `frozen` 可以冻结整个视觉端，改为 `lora` 可给 merger 的两个 Linear 也加适配器。
+- 启动后查看 `train.log` 和 `lora_modules.json`。系统按模块类型遍历，`expected_language_linears=186` 只检查总数。架构变化引起数量不符时训练会停止。r32 总可训练量应为 233,176,397。首次反向时 B 为零初始化，所以 A 的梯度为零。确认 B 的非零梯度覆盖 186/186。
+- r16 对照只改动 `rank=16`、`alpha=32` 和输出目录 `..._lora_r16`。语言适配器有 16,819,200 个参数，总可训练量为 216,357,197。两档缩放均为 2。切换 rank、alpha 或 merger 等设置不能续训原实验。
+- 检查点根目录使用标准 Lambda0 权重。验证和导出均以 FP32 计算 `W + (alpha/r) BA` 并转回基座精度，原评估程序可直接加载。两份 LoRA 配置都关闭 `cudnn_benchmark`，与评估进程的卷积设置对齐。不同设备、批量和快速注意力内核仍可能产生数值差异。
+- 续训读取 `training_state/` 中未合并的基座、适配器、优化器及随机状态。单卡实测每份完整检查点 r32 约 10.04 GiB，r16 约 9.86 GiB。r32 保存六份预计需要约 60.3 GiB，另留评估与日志空间。
+
+## 冻结整个 VLM，最多 40k 步
+
+[冻结配置](sparse5_midtrain100k_freezevlm_p1a.train.json) 从原始 `lambda0-midtrain-100k` 权重开始，训练动作专家和 Sparse5 动作头 40,000 步。学习率为 `1e-4`，开启 95% 随机裁切、±5° 旋转和颜色增强。保留 50 帧预测、4 份流噪声和非 RTC 训练。
+
+### 启动
 
 从仓库根目录执行。默认 `data/l9_v2_new/` 下包含 `l9_v2/`、`l9_v2_p1a/` 和 `l9_v2_p1a_stage3_bundle/`。数据在别处时给两条命令同时加上 `--data-root "$root" --data "$root/l9_v2_p1a_stage3_bundle"`。
 
@@ -16,12 +43,12 @@ config=configs/lambda0/posttrain/partymimic_l9/sparse5_midtrain100k_freezevlm_p1
 - 输出到 `outputs/l9_v2_p1a_sparse5_posttrain_freeze_vlm`，每 10,000 步保存一次，自动续训。实测含训练状态的单个检查点约 9.6 GiB，四份约 38 GiB。对照实验请用独立的 `--output`，避免续训上一组权重。
 - 无需重新执行 `prepare`。沿用按母布局划分的 197 条训练数据和 3 条验证数据。完整轨迹与操作片段使用训练集合并计算的同一套归一化统计量。
 
-## 训练时的两项调整
+### 冻结整个 VLM 时的两项调整
 
 1. `training.proprio_augmentation.phase = "apple_pregrasp"` 选取阶段 4 开始至右手首次闭合指令达到 0.5 前的观测。逐个块起点以 15% 概率选中，仅给归一化本体 `[29:36]` 七个右臂关节独立叠加标准差 0.03 的高斯噪声。在生成干净的离散 VLM 状态后加噪，同一观测的动作序列和 4 份流噪声共用同一份扰动。阶段和闭手时间仅用于训练样本筛选。将 `phase` 设为 `"all"` 可测试整条轨迹，设 `enabled = false` 可单独关闭扰动。
 2. `training.sparse5_static_tail_weight = 0.25` 只降低静止尾段作为训练块起点的权重。在阶段 5 从末帧向前找六个关键点位姿及两手指令逐值相同的连续区间，保留首次到达该姿态的帧为原权重。每个重复帧的权重为普通帧的 1/4，再对全训练集一起归一化。设为 1 可恢复原来的均匀采样。所有跨入尾段的动作标签、有效掩码、验证集和推理保持原样。
 
-## 当前数据核对
+### 冻结配置的数据核对
 
 预检输出中的 `sparse5_sampling` 根据训练集的有效起点计算。当前 99 条完整轨迹和 98 条操作片段合计 161,031 个起点，27,483 个处于伸手窗口。191 条末尾有 50 个重复帧，6 条因起身回正只有 9 个。指令保持相同期间，实测机器人仍可能在调整。
 
@@ -36,12 +63,14 @@ config=configs/lambda0/posttrain/partymimic_l9/sparse5_midtrain100k_freezevlm_p1
 
 ## 保存检查点后同步运行 MuJoCo
 
-这份配置默认开启 `training.l9_checkpoint_eval`。训练机使用本仓库的 `dev` 和 [PartyMimic 的 remote_deploy 部署说明](https://github.com/cxr0726/partymimic_sparse/blob/remote_deploy/docs/l9_checkpoint_eval.md)。先按该说明解包运行资产并预检 EGL、Sparse5 和 75 个起点。两个仓库建议同级，模拟器目录名为 `PartyMimic`，也可设置 `L9_PARTYMIMIC_ROOT`。两套 Python 环境相互独立。
+两份 P1-A 配置都默认开启 `training.l9_checkpoint_eval`。训练机使用本仓库的 `dev` 和 [PartyMimic 的 remote_deploy 部署说明](https://github.com/cxr0726/partymimic_sparse/blob/remote_deploy/docs/l9_checkpoint_eval.md)。先按该说明解包运行资产并预检 EGL、Sparse5 和 75 个起点。两个仓库建议同级，模拟器目录名为 `PartyMimic`，也可设置 `L9_PARTYMIMIC_ROOT`。两套 Python 环境相互独立。
 
 每次保存完成，训练同步等待 50 条完整训练布局和 25 条放篮后 P1-A 训练片段闭环评估，再继续原有验证和训练。抽样固定种子 297，全部检查点复用同一组和顺序。P1-A 每个母布局只随机选一个变体，从真实首帧接管，不执行示范后缀。训练集的分组成功率只用于跟踪拟合和执行，独立验证仍按原有流程运行。
 
 ```bash
-out=outputs/l9_v2_p1a_sparse5_posttrain_freeze_vlm
+out=outputs/l9_v2_p1a_sparse5_posttrain_lora_r32
+# out=outputs/l9_v2_p1a_sparse5_posttrain_lora_r16
+# out=outputs/l9_v2_p1a_sparse5_posttrain_freeze_vlm
 tail -F "$out/vla_eval/eval.log"
 ```
 

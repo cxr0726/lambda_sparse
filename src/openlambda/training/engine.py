@@ -25,6 +25,7 @@ from packaging.version import Version
 
 from lambda0.data import create_dataloader
 from lambda0.training.l9_eval import EVAL_TIMEOUT, evaluate_saved_checkpoint
+from lambda0.training.lora import check_adapter_gradients, install_vlm_lora, merged_state_dict
 from lambda0.training.sparse5 import configure_sparse5_training
 from lambda0.models import ACTION_CHUNK_SIZE, Lambda0, Lambda0Processor
 from lambda0.models.state_conditioning import (
@@ -338,13 +339,13 @@ def get_args_parser():
     return parser
 
 
-def set_seed(seed: int, deterministic: bool = False) -> None:
+def set_seed(seed: int, deterministic: bool = False, *, cudnn_benchmark: bool = True) -> None:
     if deterministic:
         os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     torch.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
-    cudnn.benchmark = not deterministic
+    cudnn.benchmark = cudnn_benchmark and not deterministic
     cudnn.deterministic = deterministic
     torch.use_deterministic_algorithms(deterministic)
 
@@ -465,6 +466,8 @@ def load_model_and_processor(args):
 
 def _group_name(parameter_name: str) -> str:
     if parameter_name.startswith("vlm.") or ".vlm." in parameter_name:
+        if parameter_name.endswith((".lora_a.weight", ".lora_b.weight")):
+            return "lora"
         return "vlm"
     if (
         "soft_prompt_hub" in parameter_name
@@ -508,7 +511,7 @@ def configure_trainable_action_spaces(model, requested_ids) -> tuple[int, ...]:
 
 def build_optimizer(model, args):
     grouped = {
-        name: [] for name in ("vlm", "action_expert", "conditioning", "action_heads")
+        name: [] for name in ("vlm", "lora", "action_expert", "conditioning", "action_heads")
     }
     for parameter_name, parameter in model.named_parameters():
         if parameter.requires_grad:
@@ -516,17 +519,11 @@ def build_optimizer(model, args):
     if not any(grouped.values()):
         raise ValueError("The model has no trainable parameters.")
 
-    initial_lrs = {
-        "vlm": 0.0,
-        "action_expert": 0.0,
-        "conditioning": 0.0,
-        "action_heads": 0.0,
-    }
     parameter_groups = [
         {
             "name": name,
             "params": parameters,
-            "lr": initial_lrs[name],
+            "lr": 0.0,
             "weight_decay": args.weight_decay,
         }
         for name, parameters in grouped.items()
@@ -575,8 +572,10 @@ def update_group_lrs(optimizer, step, args) -> None:
         "conditioning": args.learning_rate * args.conditioning_lr_coef,
         "action_heads": args.learning_rate,
     }
+    if getattr(args, "vlm_lora", None):
+        base_lrs["lora"] = args.learning_rate * args.vlm_lora["lr_coef"]
     for name, base_lr in base_lrs.items():
-        if name == "vlm":
+        if name in ("vlm", "lora"):
             start = args.freeze_steps
             warmup = args.warmup_steps
         else:
@@ -981,9 +980,13 @@ def load_training_checkpoint(
     # Include the per-rank micro batch when validating a topology change.
     stored_batch = None
     config_path = checkpoint / "training_config.json"
+    stored_config = {}
     if config_path.is_file():
         with config_path.open(encoding="utf-8") as file:
-            stored_batch = json.load(file).get("batch_size")
+            stored_config = json.load(file)
+            stored_batch = stored_config.get("batch_size")
+    if stored_config.get("vlm_lora") != getattr(args, "vlm_lora", None):
+        raise ValueError("Resume checkpoint vlm_lora settings differ. Use a separate output for this experiment.")
     current_batch = getattr(args, "batch_size", None)
     if stored_batch is not None and current_batch is not None:
         preserved_batch = (
@@ -1036,6 +1039,15 @@ def _read_step_marker(path: Path) -> int:
     return step
 
 
+def _publish_policy(policy, path: Path, args) -> None:
+    # Accelerate retains the original base and factors in training_state.
+    # Publish ordinary dense weights for existing strict-loading eval workers.
+    kwargs = {}
+    if getattr(args, "vlm_lora", None):
+        kwargs["state_dict"] = merged_state_dict(policy)
+    policy.save_pretrained(path, safe_serialization=True, **kwargs)
+
+
 def save_training_checkpoint(
     accelerator: Accelerator,
     model,
@@ -1061,7 +1073,7 @@ def save_training_checkpoint(
     accelerator.wait_for_everyone()
     if accelerator.is_main_process:
         online_model = accelerator.unwrap_model(model)
-        online_model.save_pretrained(temporary_dir, safe_serialization=True)
+        _publish_policy(online_model, temporary_dir, args)
         processor.save_pretrained(temporary_dir)
         if args.release_data_manifest:
             bundle = Path(args.release_data_manifest).parent
@@ -1072,7 +1084,7 @@ def save_training_checkpoint(
         ema_updates = 0
         if ema_model is not None:
             ema_dir = temporary_dir / "ema"
-            ema_model.module.save_pretrained(ema_dir, safe_serialization=True)
+            _publish_policy(ema_model.module, ema_dir, args)
             processor.save_pretrained(ema_dir)
             ema_updates = int(ema_model.n_averaged.item()) - 1
         _write_json_atomic(
@@ -1197,7 +1209,8 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
     )
     accelerator.wait_for_everyone()
     logger = get_logger(__name__, output_dir=output_dir, accelerator=accelerator)
-    set_seed(args.seed + accelerator.process_index, args.deterministic)
+    set_seed(args.seed + accelerator.process_index, args.deterministic,
+             cudnn_benchmark=getattr(args, "cudnn_benchmark", True))
     logger.info("Args: %s", args)
     if accelerator.is_main_process:
         from lambda0.runtime.environment import environment
@@ -1257,9 +1270,20 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
         args.trainable_action_space_ids,
     )
     logger.info("Trainable action-space heads: %s", trainable_action_spaces)
+    lora = getattr(args, "vlm_lora", None)
     if getattr(args, "freeze_vlm", False):
         model.freeze_vlm_backbone()
         logger.info("Frozen VLM backbone: training action expert and selected heads only.")
+    if lora:
+        inventory = install_vlm_lora(model, lora)
+        logger.info(
+            "LoRA rank=%d alpha=%s layers=%s adapter_params=%d ViT=frozen merger=%s "
+            "merger_trainable=%d total_trainable=%d",
+            lora["rank"], lora["alpha"], inventory["layers"], inventory["adapter_parameters"],
+            lora["merger"], inventory["merger_trainable_parameters"], inventory["trainable_parameters"],
+        )
+        if accelerator.is_main_process:
+            _write_json_atomic(output_dir / "lora_modules.json", inventory)
     optimizer = build_optimizer(model, args)
     # The iterable dataset owns rank and worker sharding. Preparing this
     # dataloader would shard it a second time and discard prefetched batches.
@@ -1535,6 +1559,7 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
     }
     training_metric_names = ("loss", *training_metric_blocks)
     training_metric_name_set = set(training_metric_names)
+    first_step = global_step
     while global_step < args.iters:
         step_started = time.monotonic()
         if global_step < trace_steps and accelerator.device.type == "cuda":
@@ -1636,6 +1661,8 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
             "accumulation_done",
             step_started,
         )
+        if lora and global_step == first_step:
+            check_adapter_gradients(accelerator.unwrap_model(model), logger)
         if args.max_grad_norm:
             accelerator.clip_grad_norm_(model.parameters(), args.max_grad_norm)
         optimizer.step()
@@ -1863,6 +1890,6 @@ def main(args) -> None:
         if args.iters % args.ema_update_interval:
             raise ValueError("--iters must be divisible by --ema_update_interval.")
     # Initialize newly added action-space heads identically across scaling runs.
-    set_seed(args.seed, args.deterministic)
+    set_seed(args.seed, args.deterministic, cudnn_benchmark=getattr(args, "cudnn_benchmark", True))
     model, processor = load_model_and_processor(args)
     run_training(args, model, processor)

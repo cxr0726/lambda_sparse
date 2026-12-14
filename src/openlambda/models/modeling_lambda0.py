@@ -56,6 +56,7 @@ class Lambda0(PreTrainedModel):
 
         self.vlm = vlm if vlm is not None else Qwen3_5Model(config.qwen_config)
         self._vlm_frozen = False
+        self._lora_merger = None
         runtime_action_specs = action_space_specs_from_config(config.action_space_specs)
         self.action_space = HeterogeneousActionSpace(
             hidden_size=config.expert_hidden_size,
@@ -104,6 +105,10 @@ class Lambda0(PreTrainedModel):
         super().train(mode)
         if self._vlm_frozen:
             self.vlm.eval()
+        elif self._lora_merger is not None:
+            # Keep the frozen vision trunk deterministic across train/validation transitions.
+            self.vlm.visual.eval()
+            self.vlm.visual.merger.train(mode and self._lora_merger != "frozen")
         return self
 
     @classmethod

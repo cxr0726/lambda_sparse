@@ -129,6 +129,9 @@ def resolve_pretrain(cli, config, cfg_path):
 def validate_settings(settings):
     """Fail on malformed JSON before allocating the model."""
     validate_sparse5_settings(settings)
+    if "vlm_lora" in settings:
+        from .lora import validate_lora_settings
+        validate_lora_settings(settings)
     for key in ("image_max_pixels", "iters", "save_interval", "log_interval", "validation_interval", "num_domains",
                 "validation_samples_per_episode", "validation_action_chunk_steps"):
         if key in settings:
@@ -148,7 +151,7 @@ def validate_settings(settings):
         raise ValueError("min_lr_ratio must be <= 1.")
     for key in ("gradient_checkpointing", "action_expert_gradient_checkpointing", "require_fast_linear_attention",
                 "fused_optimizer", "ddp_find_unused_parameters", "allow_world_size_change", "deterministic",
-                "freeze_vlm", "spatial_image_aug", "l9_checkpoint_eval"):
+                "freeze_vlm", "spatial_image_aug", "l9_checkpoint_eval", "cudnn_benchmark"):
         if key in settings and not isinstance(settings[key], bool):
             raise ValueError(f"training.{key} must be a JSON boolean.")
     betas = settings["betas"]
@@ -189,14 +192,14 @@ def resolve_experiment(cli):
     # Algorithmic contracts remain fixed; optimizer/system knobs are explicit.
     allowed_overrides = {"image_max_pixels", "spatial_image_aug", "learning_rate", "vlm_lr_coef", "conditioning_lr_coef", "weight_decay", "betas",
                          "max_grad_norm", "iters", "warmup_steps", "new_module_warmup_steps", "min_lr_ratio", "ema_decay",
-                         "freeze_vlm", "proprio_augmentation", "sparse5_static_tail_weight", "l9_checkpoint_eval",
+                         "freeze_vlm", "vlm_lora", "proprio_augmentation", "sparse5_static_tail_weight", "l9_checkpoint_eval",
                          "validation_interval", "validation_samples_per_episode", "validation_max_batches",
                          "validation_action_chunk_steps", "save_interval", "log_interval", "num_workers",
                          "gradient_checkpointing", "action_expert_gradient_checkpointing", "mixed_precision",
                          "dtype", "require_fast_linear_attention", "fused_optimizer", "num_domains",
                          "state_conditioning_mode", "state_discrete_bins", "reset_action_space_ids",
                          "trainable_action_space_ids", "ddp_find_unused_parameters", "allow_world_size_change",
-                         "deterministic", "report_to", "wandb_project", "wandb_entity", "wandb_run_name", "wandb_group", "wandb_tags"}
+                         "deterministic", "cudnn_benchmark", "report_to", "wandb_project", "wandb_entity", "wandb_run_name", "wandb_group", "wandb_tags"}
     if not isinstance(overrides, dict) or set(overrides) - allowed_overrides:
         raise ValueError("Unknown/contract-changing training override.")
     settings.update(overrides)
