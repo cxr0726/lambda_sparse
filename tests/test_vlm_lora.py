@@ -13,7 +13,13 @@ import torch
 from torch import nn
 
 from lambda0.models.modeling_lambda0 import Lambda0
-from lambda0.training.engine import build_optimizer, load_training_checkpoint, update_group_lrs
+from lambda0.training.engine import (
+    _publish_policy,
+    build_optimizer,
+    load_training_checkpoint,
+    promote_trainable_parameters_to_fp32,
+    update_group_lrs,
+)
 from lambda0.training.lora import (
     LoRALinear,
     check_adapter_gradients,
@@ -68,8 +74,11 @@ class LoRATests(unittest.TestCase):
             validate_settings(dict(self.settings, cudnn_benchmark=1))
         r32 = json.loads(PRESET.with_name("sparse5_midtrain100k_lora_r32_p1a.train.json").read_text())
         paired = copy.deepcopy(self.recipe)
-        paired["training"]["vlm_lora"].update(rank=32, alpha=64)
-        paired["output"] = paired["output"].replace("lora_r16", "lora_r32")
+        paired["training"]["vlm_lora"].update(rank=32, alpha=64, lr_coef=0.3)
+        paired["training"]["fp32_trainable_params"] = True
+        paired["batch_size"] = 8
+        paired.pop("gradient_accumulation_steps")
+        paired["output"] = paired["output"].replace("lora_r16", "lora_r32_fp32")
         self.assertEqual(paired, r32)
         self.assertNotEqual(self.recipe["output"], r32["output"])
         with self.assertRaises(ValueError):
@@ -78,6 +87,71 @@ class LoRATests(unittest.TestCase):
                            ("merger", "typo"), ("lr_coef", 0), ("dropout", 1)):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 validate_settings(dict(self.settings, vlm_lora={**self.cfg, key: value}))
+
+    def test_fp32_recipes(self):
+        for filename, peak, warmup, merger in (
+            ("sparse5_midtrain100k_lora_r32_p1a.train.json", 1e-4, 500, "full"),
+            ("sparse5_lora32_recovery_round1.train.json", 3e-5, 200, "frozen"),
+        ):
+            with self.subTest(filename=filename):
+                recipe = json.loads(PRESET.with_name(filename).read_text())
+                cfg = recipe["training"]
+                validate_settings(cfg)
+                self.assertEqual((recipe["batch_size"], recipe["global_batch_size"]), (8, 32))
+                self.assertNotIn("gradient_accumulation_steps", recipe)
+                self.assertIs(cfg["fp32_trainable_params"], True)
+                self.assertEqual(cfg["mixed_precision"], "bf16")
+                self.assertEqual(cfg["vlm_lora"]["merger"], merger)
+                self.assertFalse(cfg.get("sparse5_block_weights", False))
+                with self.assertRaisesRegex(ValueError, "fp32_trainable_params"):
+                    validate_settings(dict(cfg, fp32_trainable_params="false"))
+                model = TinyPolicy()
+                install_vlm_lora(model, dict(self.cfg, merger=merger))
+                args = SimpleNamespace(**dict(cfg, freeze_steps=0, use_cosine_decay=True, fused_optimizer=False))
+                opt = build_optimizer(model, args)
+                update_group_lrs(opt, warmup - 1, args)
+                groups = {g["name"]: g for g in opt.param_groups}
+                self.assertAlmostEqual(groups["lora"]["lr"], 0.3 * peak, places=12)
+                update_group_lrs(opt, args.new_module_warmup_steps - 1, args)
+                self.assertAlmostEqual(groups["action_expert"]["lr"], peak, places=12)
+
+    def test_fp32_masters_preserve_small_updates_and_dense_export(self):
+        for merger in ("full", "frozen"):
+            with self.subTest(merger=merger):
+                model = TinyPolicy().bfloat16()
+                dense = copy.deepcopy(model)
+                cfg = dict(self.cfg, merger=merger)
+                install_vlm_lora(model, cfg)
+                model.action_expert.weight.detach().fill_(0.02)
+                trainable = [p for p in model.parameters() if p.requires_grad]
+                expected = sum(p.numel() for p in trainable if p.dtype == torch.bfloat16)
+                self.assertEqual(promote_trainable_parameters_to_fp32(model), expected)
+                self.assertEqual(promote_trainable_parameters_to_fp32(model), 0)
+                for p in model.parameters():
+                    self.assertEqual(p.dtype, torch.float32 if p.requires_grad else torch.bfloat16)
+                self.assertEqual(next(model.vlm.visual.merger.parameters()).requires_grad, merger == "full")
+                param = model.action_expert.weight
+                before = param.detach().clone()
+                opt = torch.optim.AdamW(trainable, lr=1.5e-5)
+                param.grad = torch.ones_like(param)
+                opt.step()
+                self.assertTrue(torch.all(before > param))
+                self.assertTrue(torch.equal(before.bfloat16(), param.bfloat16()))
+                for key in ("exp_avg", "exp_avg_sq"):
+                    self.assertEqual(opt.state[param][key].dtype, torch.float32)
+                # A succession of sub-ULP updates must eventually reach the published policy.
+                for _ in range(9):
+                    opt.step()
+                self.assertTrue(torch.all(param.bfloat16() < before.bfloat16()))
+                raw = copy.deepcopy(model.state_dict())
+                model.save_pretrained = Mock()
+                _publish_policy(model, Path("unused"), SimpleNamespace(vlm_lora=cfg, fp32_trainable_params=True))
+                published = model.save_pretrained.call_args.kwargs["state_dict"]
+                dense.load_state_dict(published, strict=True)
+                self.assertTrue(all(t.dtype == torch.bfloat16 for t in published.values()))
+                self.assertTrue(torch.equal(published["action_expert.weight"], param.bfloat16()))
+                for name, value in model.state_dict().items():
+                    torch.testing.assert_close(value, raw[name], rtol=0, atol=0)
 
     def test_coverage_guards(self):
         m = TinyPolicy()
@@ -180,6 +254,10 @@ class LoRATests(unittest.TestCase):
             (root / "state.json").write_text(json.dumps(state))
             (root / "training_config.json").write_text(json.dumps({"vlm_lora": self.cfg}))
             self.assertEqual(load_training_checkpoint(accelerator, root, args), 17)
+            args.fp32_trainable_params = True
+            with self.assertRaisesRegex(ValueError, "fp32_trainable_params"):
+                load_training_checkpoint(accelerator, root, args)
+            args.fp32_trainable_params = False
             for changed in (dict(self.cfg, alpha=8), None):
                 args.vlm_lora = changed
                 with self.assertRaisesRegex(ValueError, "vlm_lora"):

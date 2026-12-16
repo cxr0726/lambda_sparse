@@ -301,6 +301,12 @@ def get_args_parser():
         default="auto",
     )
     parser.add_argument(
+        "--fp32_trainable_params",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Keep trainable parameters and AdamW moments in FP32 without promoting the frozen backbone.",
+    )
+    parser.add_argument(
         "--mixed_precision",
         choices=("no", "fp16", "bf16"),
         default="bf16",
@@ -507,6 +513,17 @@ def configure_trainable_action_spaces(model, requested_ids) -> tuple[int, ...]:
             for parameter in module_dict[str(space_id)].parameters():
                 parameter.requires_grad_(trainable)
     return tuple(sorted(selected))
+
+
+def promote_trainable_parameters_to_fp32(model) -> int:
+    """Run once after freezing and adapter installation, before AdamW and DDP."""
+    promoted = 0
+    for param in model.parameters():
+        if param.requires_grad and param.is_floating_point() and param.dtype != torch.float32:
+            # Preserve Parameter identity, including any shared references.
+            param.data = param.detach().float()
+            promoted += param.numel()
+    return promoted
 
 
 def build_optimizer(model, args):
@@ -723,17 +740,18 @@ def run_validation(
                     accelerator.device,
                     policy,
                 )
-                loss_dict = policy(
-                    **inputs,
-                    rtc_max_delay=0,
-                    action_expert_noise_samples=noise_samples,
-                    noise_seed=(
-                        seed
-                        + split_index * 1_000_000_000
-                        + accelerator.process_index * 1_000_000
-                        + batch_index
-                    ),
-                )
+                with accelerator.autocast():
+                    loss_dict = policy(
+                        **inputs,
+                        rtc_max_delay=0,
+                        action_expert_noise_samples=noise_samples,
+                        noise_seed=(
+                            seed
+                            + split_index * 1_000_000_000
+                            + accelerator.process_index * 1_000_000
+                            + batch_index
+                        ),
+                    )
                 if action_chunk_mse:
                     generation_keys = (
                         "input_ids",
@@ -985,6 +1003,8 @@ def load_training_checkpoint(
         with config_path.open(encoding="utf-8") as file:
             stored_config = json.load(file)
             stored_batch = stored_config.get("batch_size")
+    if stored_config.get("fp32_trainable_params", False) != getattr(args, "fp32_trainable_params", False):
+        raise ValueError("Resume checkpoint fp32_trainable_params differ. Start a new experiment in a separate output.")
     if stored_config.get("vlm_lora") != getattr(args, "vlm_lora", None):
         raise ValueError("Resume checkpoint vlm_lora settings differ. Use a separate output for this experiment.")
     if stored_config.get("sparse5_block_weights", False) != getattr(args, "sparse5_block_weights", False):
@@ -1046,10 +1066,17 @@ def _read_step_marker(path: Path) -> int:
 def _publish_policy(policy, path: Path, args) -> None:
     # Accelerate retains the original base and factors in training_state.
     # Publish ordinary dense weights for existing strict-loading eval workers.
-    kwargs = {}
-    if getattr(args, "vlm_lora", None):
-        kwargs["state_dict"] = merged_state_dict(policy)
-    policy.save_pretrained(path, safe_serialization=True, **kwargs)
+    state = merged_state_dict(policy) if getattr(args, "vlm_lora", None) else None
+    if getattr(args, "fp32_trainable_params", False):
+        # Match the backbone dtype written to config.json by save_pretrained.
+        # Cast only the export copy, leaving trainable parameters and AdamW intact.
+        dtype = policy.dtype
+        if state is None:
+            state = policy.state_dict()
+        for key, value in state.items():
+            if value.is_floating_point() and value.dtype != dtype:
+                state[key] = value.to(device="cpu", dtype=dtype)
+    policy.save_pretrained(path, safe_serialization=True, state_dict=state)
 
 
 def _copy_release_bundle(manifest: Path, destination: Path) -> None:
@@ -1298,6 +1325,9 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
         )
         if accelerator.is_main_process:
             _write_json_atomic(output_dir / "lora_modules.json", inventory)
+    if getattr(args, "fp32_trainable_params", False):
+        promoted = promote_trainable_parameters_to_fp32(model)
+        logger.info("Promoted %d trainable parameters to FP32 before AdamW. Policy dtype: %s", promoted, model.dtype)
     optimizer = build_optimizer(model, args)
     # The iterable dataset owns rank and worker sharding. Preparing this
     # dataloader would shard it a second time and discard prefetched batches.
