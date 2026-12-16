@@ -14,10 +14,12 @@
 | 保存后同步运行仿真 | `training.l9_checkpoint_eval` | true |
 | 新实验目录 | `output` | `../../../../outputs/l9_recovery_round1_lora32` |
 
-在 `data/l9_v2_new` 下并列放置 `l9_v2`、`l9_v2_p1a` 和 `l9_recovery_round1`。使用恢复导出器产生的 70/30 混合清单和基座统计量，无需重新计算。仿真用 [PartyMimic speed-up 部署说明](https://github.com/cxr0726/partymimic_sparse/tree/speed-up/tools/deploy/l9_round1) 中的代码和资产，原评估资产可复用。每次保存后默认无教师介入，严格 50/25 分组评估 val15、train50、p1a25。文末旧 P1-A 实验的 `remote_deploy` 评估器仅支持两组元数据。
+在 `data/l9_v2_new` 下并列放置 `l9_v2`、`l9_v2_p1a` 和 `l9_recovery_round1`。使用恢复导出器产生的 70/30 混合清单和基座统计量，无需重新计算。仿真用 [PartyMimic remote_deploy 部署说明](https://github.com/cxr0726/partymimic_sparse/tree/remote_deploy/tools/deploy/l9_round1) 中的代码和资产，原评估资产可复用。每次保存后默认无教师介入，严格 50/25 分组评估 val15、train50、p1a25。旧 P1-A 实验的 50/15 协议仅供单独复测。
 
 ```bash
 # 在本仓库根目录进行数据、配置和模拟器检查
+export L9_EVAL_PROTOCOL=strict25
+export L9_GROUPS=val15,train50,p1a25
 bash scripts/l9_round1/run.sh check
 bash scripts/l9_round1/run.sh smoke
 # 从 30k 启动本轮训练
@@ -112,6 +114,8 @@ config=configs/lambda0/posttrain/partymimic_l9/sparse5_midtrain100k_freezevlm_p1
 按新分布约 2.68% 的全部训练观测会被扰动。设置主要针对伸手时对本体姿态的依赖。数据和训练流程检查无法预测闭环成功率。建议保持数据、训练步数和尾段权重相同，以关闭扰动的配置为对照，分开比较到桌、抬果、重复闭手、投递和末段站稳。
 
 ## 原 P1-A 实验保存检查点后同步运行 MuJoCo
+
+仅在复现历史 50/15 结果时，在独立终端执行 `export L9_EVAL_PROTOCOL=legacy15`，并使用原两组数据。训练结束后执行 `unset L9_EVAL_PROTOCOL`。新版评估器默认使用严格 50/25，恢复混训和对应的 30k 基座对照均使用新版协议。不同协议须使用独立的输出目录。
 
 两份 P1-A 配置都默认开启 `training.l9_checkpoint_eval`。训练机使用本仓库的 `dev` 和 [PartyMimic 的 remote_deploy 部署说明](https://github.com/cxr0726/partymimic_sparse/blob/remote_deploy/docs/l9_checkpoint_eval.md)。先按该说明解包运行资产并预检 EGL、Sparse5 和 75 个起点。两个仓库建议同级，模拟器目录名为 `PartyMimic`，也可设置 `L9_PARTYMIMIC_ROOT`。两套 Python 环境相互独立。
 
