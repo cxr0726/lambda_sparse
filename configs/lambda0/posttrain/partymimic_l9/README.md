@@ -2,21 +2,36 @@
 
 ## 模块三恢复混训
 
-[Round 1 配置](sparse5_lora32_recovery_round1.train.json) 以已发布的 LoRA32 30k 完整权重为基座。保留 Sparse5 动作头，重新初始化增量适配器和优化器。冻结视觉端与 merger，训练语言 LoRA、动作专家及对应条件和动作头。学习率 3e-5，单卡微批 2，累积 16 次，总批量 32，非 RTC。内置验证间隔 500 步，保存间隔 1,000 步，未启用附加仿真评估。
+直接修改仓库中的 [Round 1 训练 JSON](sparse5_lora32_recovery_round1.train.json)。[启动脚本](../../../../scripts/l9_round1/run.sh) 负责环境和启动，训练时只传 `--config`。`STEPS` 和 `BATCH_SIZE` 不再覆盖配置。相对路径从 JSON 所在目录解析，`model` 默认接续[原 LoRA32 实验](sparse5_midtrain100k_lora_r32_p1a.train.json)的 `outputs/l9_v2_p1a_sparse5_posttrain_lora_r32/ckpt-30000`。若本机目录名为 `lora32`，改 `model` 或给此检查点建软链接即可。
 
-手动开启闭环时，加 `--l9-checkpoint-eval` 并将 `L9_PARTYMIMIC_ROOT` 指向配齐资产的 PartyMimic `speed-up`。该入口支持三组混训元数据，用严格一维 50/25 分别评估 val15、train50 和 p1a25，默认不介入教师。也可以使用 [Round 1 独立部署包](https://github.com/cxr0726/partymimic_sparse/tree/speed-up/tools/deploy/l9_round1)，包内默认每千步评估。下面其他 P1-A 实验使用的旧 remote_deploy 评估器仅支持两组元数据。
+从合并后的完整 30k 权重保留 Sparse5 动作头，重新初始化增量适配器和优化器。冻结视觉端和 merger，训练语言 LoRA、动作专家及对应条件和动作头。沿用有效动作标量等权 MSE，`training.sparse5_block_weights=false`，非 RTC。
 
-将 PartyMimic 的 `data_vla/l9_v2_new` 作为 `data/l9_v2_new`，保留原完整轨、P1-A 和 `l9_recovery_round1` 三个数据目录。使用恢复导出器产生的混合清单和基座统计量，不重新运行统计估计。检查点仅携带元数据，恢复视频和 Parquet 从同一数据根目录读取。
+| 要修改的设置 | JSON 字段 | 默认值 |
+| --- | --- | --- |
+| 微批与全局批量 | `batch_size`、`global_batch_size` | 2、32，单卡累积 16 次。把微批改成 8 则累积 4 次 |
+| 步数与学习率 | `training.iters`、`training.learning_rate` | 5,000、3e-5 |
+| 离线验证与保存间隔 | `training.validation_interval`、`training.save_interval` | 500、1,000 |
+| 保存后同步运行仿真 | `training.l9_checkpoint_eval` | true |
+| 新实验目录 | `output` | `../../../../outputs/l9_recovery_round1_lora32` |
+
+在 `data/l9_v2_new` 下并列放置 `l9_v2`、`l9_v2_p1a` 和 `l9_recovery_round1`。使用恢复导出器产生的 70/30 混合清单和基座统计量，无需重新计算。仿真用 [PartyMimic speed-up 部署说明](https://github.com/cxr0726/partymimic_sparse/tree/speed-up/tools/deploy/l9_round1) 中的代码和资产，原评估资产可复用。每次保存后默认无教师介入，严格 50/25 分组评估 val15、train50、p1a25。文末旧 P1-A 实验的 `remote_deploy` 评估器仅支持两组元数据。
+
+```bash
+# 在本仓库根目录进行数据、配置和模拟器检查
+bash scripts/l9_round1/run.sh check
+bash scripts/l9_round1/run.sh smoke
+# 从 30k 启动本轮训练
+bash scripts/l9_round1/run.sh train
+# 同一实验中断后才使用
+# bash scripts/l9_round1/run.sh resume
+```
+
+也可以沿用以前的 CLI，以下两行分别为参数预检和训练，无须与上面的训练命令重复执行。开始独立实验前改 `output`，保持新输出目录为空。
 
 ```bash
 config=configs/lambda0/posttrain/partymimic_l9/sparse5_lora32_recovery_round1.train.json
 .venv/bin/lambda0 train --config "$config" --check-only
-.venv/bin/python scripts/check_sparse5_recovery.py \
-  --bundle data/l9_v2_new/l9_recovery_round1 \
-  --reference-bundle outputs/l9_v2_p1a_sparse5_posttrain_lora32/ckpt-30000/data_bundle \
-  --expected-recovery 0.30 --num-workers 2 --batches 64
-# 开始新一轮时运行
-# .venv/bin/lambda0 train --config "$config"
+.venv/bin/lambda0 train --config "$config"
 ```
 
 ### 原示范保留自然帧比例，恢复数据按轨迹均匀抽取
@@ -96,7 +111,7 @@ config=configs/lambda0/posttrain/partymimic_l9/sparse5_midtrain100k_freezevlm_p1
 
 按新分布约 2.68% 的全部训练观测会被扰动。设置主要针对伸手时对本体姿态的依赖。数据和训练流程检查无法预测闭环成功率。建议保持数据、训练步数和尾段权重相同，以关闭扰动的配置为对照，分开比较到桌、抬果、重复闭手、投递和末段站稳。
 
-## 保存检查点后同步运行 MuJoCo
+## 原 P1-A 实验保存检查点后同步运行 MuJoCo
 
 两份 P1-A 配置都默认开启 `training.l9_checkpoint_eval`。训练机使用本仓库的 `dev` 和 [PartyMimic 的 remote_deploy 部署说明](https://github.com/cxr0726/partymimic_sparse/blob/remote_deploy/docs/l9_checkpoint_eval.md)。先按该说明解包运行资产并预检 EGL、Sparse5 和 75 个起点。两个仓库建议同级，模拟器目录名为 `PartyMimic`，也可设置 `L9_PARTYMIMIC_ROOT`。两套 Python 环境相互独立。
 

@@ -23,7 +23,11 @@ def _launch(checkpoint: Path, output: Path, device: str) -> None:
     )
     project = Path(env.get("L9_OPENLAMBDA_ROOT", root)).resolve()
     pm = Path(env.get("L9_PARTYMIMIC_ROOT", project.parent / "PartyMimic")).resolve()
-    python = Path(env.get("L9_PARTYMIMIC_PYTHON", pm / ".venv/bin/python"))
+    # Popen changes cwd to PartyMimic. Keep relative overrides anchored to the
+    # training directory, without dereferencing the venv's Python symlink.
+    python = Path(env.get("L9_PARTYMIMIC_PYTHON", pm / ".venv/bin/python")).absolute()
+    if env.get("L9_RUNTIME_ROOT"):
+        env["L9_RUNTIME_ROOT"] = str(Path(env["L9_RUNTIME_ROOT"]).expanduser().resolve())
     script = pm / "tools/eval/eval_l9_checkpoint.py"
     for path in (python, script, project / "scripts/sparse5_eval_worker.py"):
         if not path.is_file():

@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -35,6 +36,43 @@ class L9HookTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "l9_checkpoint_eval"):
             validate_settings(dict(settings, l9_checkpoint_eval="false"))
 
+    def test_round1_uses_repo_json_without_cli_hyperparameters(self):
+        project = Path(__file__).resolve().parents[1]
+        relative = Path("configs/lambda0/posttrain/partymimic_l9")
+        cfg = relative / "sparse5_lora32_recovery_round1.train.json"
+        experiment = json.loads((project / cfg).read_text())
+        previous = json.loads(
+            (project / relative / "sparse5_midtrain100k_lora_r32_p1a.train.json").read_text()
+        )
+        self.assertEqual(experiment["model"], previous["output"] + "/ckpt-30000")
+        self.assertIs(experiment["training"]["l9_checkpoint_eval"], True)
+
+        # Only the path/seed helper runs real Python. Capture the launch arguments
+        # in a temporary checkout with no model, training data or virtualenv.
+        script = Path("scripts/l9_round1/run.sh")
+        for path in (script, cfg):
+            (self.root / path).parent.mkdir(parents=True)
+            (self.root / path).write_bytes((project / path).read_bytes())
+        probe = self.root / "python"
+        probe.write_text(
+            '#!/bin/bash\nif [[ "$1" == - ]]; then exec "$TEST_PYTHON" "$@"; fi\n'
+            'printf "%s\\n" "$PYTHONHASHSEED" "$@"\n'
+        )
+        probe.chmod(0o755)
+        env = dict(
+            os.environ,
+            L9_OPENLAMBDA_PYTHON=str(probe),
+            TEST_PYTHON=sys.executable,
+            STEPS="1234",
+            BATCH_SIZE="7",
+        )
+        expected = [str(experiment["seed"]), "-m", "lambda0", "train", "--config", str(cfg)]
+        for action, extra in (("train", []), ("resume", ["--resume", "auto"])):
+            arguments = subprocess.check_output(
+                ["bash", str(self.root / script), action], text=True, env=env
+            )
+            self.assertEqual(arguments.splitlines(), expected + extra)
+
     def test_sync_and_environment(self):
         # Use a tiny real subprocess to exercise process isolation and wait semantics.
         pm = self.root / "PartyMimic"
@@ -45,6 +83,7 @@ from pathlib import Path
 assert "RANK" not in os.environ and "WORLD_SIZE" not in os.environ
 assert os.environ["CUDA_VISIBLE_DEVICES"] == "7"
 assert os.environ["L9_OPENLAMBDA_PYTHON"] == sys.executable
+assert Path(os.environ["L9_RUNTIME_ROOT"]) == Path(os.environ["L9_OPENLAMBDA_ROOT"]) / "assets"
 assert sys.argv[sys.argv.index("--device") + 1] == "cuda:0"
 model = Path(sys.argv[sys.argv.index("--model") + 1])
 out = Path(sys.argv[sys.argv.index("--output") + 1])
@@ -56,6 +95,7 @@ assert model.is_dir() and model.name == "ckpt-10000"
             L9_PARTYMIMIC_ROOT=str(pm),
             L9_PARTYMIMIC_PYTHON=sys.executable,
             L9_OPENLAMBDA_ROOT=str(Path(__file__).resolve().parents[1]),
+            L9_RUNTIME_ROOT=os.path.relpath(Path(__file__).resolve().parents[1] / "assets"),
             RANK="0",
             WORLD_SIZE="4",
             CUDA_VISIBLE_DEVICES="7",
