@@ -20,6 +20,29 @@ from lambda0.training import runner
 
 
 class WeightedLossTests(unittest.TestCase):
+    def test_round1_config_keeps_equal_scalar_weights(self):
+        cfg = Path(__file__).resolve().parents[1] / (
+            "configs/lambda0/posttrain/partymimic_l9/"
+            "sparse5_lora32_recovery_round1.train.json"
+        )
+        enabled = json.loads(cfg.read_text())["training"]["sparse5_block_weights"]
+        self.assertIs(enabled, False)
+        # A wrist coordinate and a finger get exactly the same weight as a pelvis
+        # coordinate. The short teacher tail contributes no post-handback labels.
+        x = torch.ones((2, 50, MAX_ACTION_DIM), requires_grad=True)
+        mask = torch.zeros_like(x, dtype=torch.bool)
+        mask[0, :5, :53] = True
+        mask[1, :, :53] = True
+        y = torch.zeros_like(x)
+        y[0, :5, 52] = 4.0
+        y[~mask] = 100.0
+        loss = compute_heterogeneous_loss(
+            x, y, torch.tensor([6, 6]), mask, sparse5_block_weights=enabled
+        )["loss"]
+        torch.testing.assert_close(loss, (x - y)[mask].square().mean())
+        loss.backward()
+        torch.testing.assert_close(x.grad, 2 * (x - y) * mask / mask.sum())
+
     def test_nonuniform_valid_lengths_gradient_and_raw_metrics(self):
         pred = torch.ones((3, 50, MAX_ACTION_DIM), requires_grad=True)
         mask = torch.zeros_like(pred, dtype=torch.bool)

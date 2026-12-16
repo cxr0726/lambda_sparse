@@ -4,6 +4,8 @@
 
 [Round 1 配置](sparse5_lora32_recovery_round1.train.json) 以已发布的 LoRA32 30k 完整权重为基座。保留 Sparse5 动作头，重新初始化增量适配器和优化器。冻结视觉端与 merger，训练语言 LoRA、动作专家及对应条件和动作头。学习率 3e-5，单卡微批 2，累积 16 次，总批量 32，非 RTC。内置验证间隔 500 步，保存间隔 1,000 步，未启用附加仿真评估。
 
+手动开启闭环时，加 `--l9-checkpoint-eval` 并将 `L9_PARTYMIMIC_ROOT` 指向配齐资产的 PartyMimic `speed-up`。该入口支持三组混训元数据，用严格一维 50/25 分别评估 val15、train50 和 p1a25，默认不介入教师。也可以使用 [Round 1 独立部署包](https://github.com/cxr0726/partymimic_sparse/tree/speed-up/tools/deploy/l9_round1)，包内默认每千步评估。下面其他 P1-A 实验使用的旧 remote_deploy 评估器仅支持两组元数据。
+
 将 PartyMimic 的 `data_vla/l9_v2_new` 作为 `data/l9_v2_new`，保留原完整轨、P1-A 和 `l9_recovery_round1` 三个数据目录。使用恢复导出器产生的混合清单和基座统计量，不重新运行统计估计。检查点仅携带元数据，恢复视频和 Parquet 从同一数据根目录读取。
 
 ```bash
@@ -31,7 +33,7 @@ config=configs/lambda0/posttrain/partymimic_l9/sparse5_lora32_recovery_round1.tr
 
 恢复组使用 `episode.mode=uniform`。每条恢复轨迹概率为 `0.30 / 50 = 0.60%`，相当于混训中原 197 条平均概率的 `(0.30 / 50) / (0.70 / 197) ≈ 1.69` 倍。相对完整示范或 P1-A 各自的组内单轨平均值，分别为 1.10 和 3.72 倍。
 
-恢复轨的采样和截断按 `repair_spans` 在原时间轴上执行。跳过首个接管前缀、中间失败的学生段、末尾预览，教师段末尾只允许至少 5 拍有效的起点。FM 仅供诊断。配置的 53 维加权损失对两组生效，按有效标量权重归一。因有效动作块长度不同，30% 的起点概率不保证 30% 的有效监督行或梯度贡献。
+恢复轨的采样和截断按 `repair_spans` 在原时间轴上执行。跳过首个接管前缀、中间失败的学生段、末尾预览，教师段末尾只允许至少 5 拍有效的起点。FM 仅供诊断。恢复配置明确设置 `sparse5_block_weights=false`，与原 LoRA32 30k 一样对 53 维中的有效标量做等权均方误差。手腕和手指保留分组诊断指标。因有效动作块长度不同，30% 的起点概率不保证 30% 的有效监督行或梯度贡献。
 
 ## 冻结 ViT，语言主干 LoRA，最多 30k 步
 

@@ -331,7 +331,7 @@ def main(argv=None):
     for name in ("batch-size", "global-batch-size", "gradient-accumulation-steps", "seed", "num-workers"):
         parser.add_argument("--" + name, type=int)
     parser.add_argument("--l9-checkpoint-eval", action=argparse.BooleanOptionalAction, default=None,
-                        help="Run 50 full + 25 P1-A train rollouts synchronously after each save.")
+                        help="Run the selected PartyMimic L-9 panel synchronously after each save.")
     parser.add_argument("--rtc", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--prediction-type", choices=("x0", "velocity"))
     parser.add_argument("--initialization", choices=("vlm", "midtrain", "posttrain", "auto"))

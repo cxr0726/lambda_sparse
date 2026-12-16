@@ -63,6 +63,6 @@
     "report_to": [
       "tensorboard"
     ],
-    "sparse5_block_weights": true
+    "sparse5_block_weights": false
   }
 }
