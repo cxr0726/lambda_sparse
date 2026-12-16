@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import Any, Mapping, Sequence
 
-from lambda0.models.action_specs import get_action_space_spec
+from lambda0.models.action_specs import ROBOT_PARTYMIMIC_SPARSE5, get_action_space_spec
 
 from .epoch_sampling import EpochEpisode, SampleRequest, build_epoch_requests
 
@@ -23,6 +24,7 @@ class _DatasetPool:
     weight: float
     tasks: tuple[_TaskPool, ...]
     task_weights: tuple[float, ...]
+    cumulative_frames: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -87,6 +89,7 @@ class HierarchicalSampler:
             plan = self._default_plan(metas)
         self.strategy = str(plan.get("strategy", ""))
         self.frame_leaves = []
+        self.sparse5_timesteps = self._sparse5_timesteps(metas)
         if self.strategy == "frame_uniform":
             if set(plan) != {"strategy"}:
                 raise ValueError("frame_uniform does not accept mixture weights.")
@@ -105,6 +108,43 @@ class HierarchicalSampler:
             return
         self.groups = self._compile(metas, plan)
         self.group_weights = tuple(group.weight for group in self.groups)
+
+    def _sparse5_timesteps(self, metas):
+        """Compile weighted absolute ticks without changing dataset/episode mass."""
+        sparse = {
+            name: meta for name, meta in metas.items()
+            if meta.get("action_space") == ROBOT_PARTYMIMIC_SPARSE5.name
+            and (
+                isinstance(meta["_episodes"], list)
+                or meta.get("sparse5_recovery")
+                or meta.get("sparse5_event_weighting")
+            )
+        }
+        if not sparse:
+            return {}
+        from .domain_handler.sparse5 import sparse5_timestep_distribution
+
+        selective = {}
+        for name, meta in sparse.items():
+            for i, item in enumerate(meta["_episodes"]):
+                distribution = sparse5_timestep_distribution(meta, item)
+                if distribution is None:
+                    continue
+                if self.strategy != "hierarchical_iid":
+                    raise ValueError("Selective Sparse5 training requires hierarchical_iid sampling.")
+                starts, probabilities = distribution
+                selective[name, i] = (starts, probabilities.cumsum())
+        if selective:
+            # For a mixed run drive even plain demonstrations from the same
+            # seeded stream. Existing non-recovery recipes stay unchanged.
+            for name, meta in sparse.items():
+                for i, item in enumerate(meta["_episodes"]):
+                    if (name, i) not in selective:
+                        starts = item.get("valid_sample_indices", range(item["length"]))
+                        if starts is None or not len(starts):
+                            raise ValueError(f"Empty valid_sample_indices in {name}[{i}].")
+                        selective[name, i] = (starts, None)
+        return selective
 
     def reweight_frame_tails(
         self, starts: Mapping[tuple[str, int], int], weight: float,
@@ -206,8 +246,19 @@ class HierarchicalSampler:
             group_weight = _positive_number(raw_group["weight"], f"{context}.weight")
             action_space = get_action_space_spec(raw_group["action_space"]).name
 
-            if raw_group["episode"] != {"mode": "uniform"}:
-                raise ValueError(f"{context}.episode must be {{'mode': 'uniform'}}.")
+            by_frame = raw_group["episode"] == {"mode": "valid_frames"}
+            if by_frame:
+                if (
+                    plan["strategy"] != "hierarchical_iid"
+                    or action_space != ROBOT_PARTYMIMIC_SPARSE5.name
+                    or raw_group["task"] != {"mode": "none", "key": None}
+                ):
+                    raise ValueError(
+                        f"{context}.episode valid_frames needs Sparse5 hierarchical_iid "
+                        "with task.mode=none."
+                    )
+            elif raw_group["episode"] != {"mode": "uniform"}:
+                raise ValueError(f"{context}.episode must use uniform or valid_frames.")
             timestep_config = raw_group["timestep"]
             if not isinstance(timestep_config, Mapping):
                 raise TypeError(f"{context}.timestep must be an object.")
@@ -284,6 +335,9 @@ class HierarchicalSampler:
                         ),
                         tasks=tasks,
                         task_weights=task_weights,
+                        cumulative_frames=(
+                            self._valid_frame_counts(dataset_name, meta) if by_frame else None
+                        ),
                     )
                 )
                 assigned.add(dataset_name)
@@ -304,6 +358,24 @@ class HierarchicalSampler:
                 + ", ".join(sorted(missing))
             )
         return tuple(groups)
+
+    def _valid_frame_counts(self, name: str, meta: Mapping[str, Any]) -> tuple[int, ...]:
+        """Size-bias original episodes so every eligible start gets equal mass."""
+        lengths = []
+        for i, item in enumerate(meta["_episodes"]):
+            key = (name, i)
+            if key in self.sparse5_timesteps and self.sparse5_timesteps[key][1] is not None:
+                raise ValueError("valid_frames cannot override selective Sparse5 weights.")
+            starts = item.get("valid_sample_indices")
+            if (
+                not starts
+                or any(type(t) is not int or not 0 <= t < item["length"] for t in starts)
+                or len(set(starts)) != len(starts)
+            ):
+                raise ValueError(f"Invalid valid_sample_indices in {name}[{i}].")
+            self.sparse5_timesteps[key] = (starts, None)
+            lengths.append(len(starts))
+        return tuple(accumulate(lengths))
 
     @staticmethod
     def _compile_tasks(
@@ -356,12 +428,25 @@ class HierarchicalSampler:
             k=1,
         )[0]
         task = rng.choices(dataset.tasks, weights=dataset.task_weights, k=1)[0]
-        episode_index = rng.choice(task.episode_indices)
+        episode_index = (
+            rng.choice(task.episode_indices)
+            if dataset.cumulative_frames is None
+            else rng.choices(task.episode_indices, cum_weights=dataset.cumulative_frames, k=1)[0]
+        )
+        timestep_index = None
+        options = self.sparse5_timesteps.get((dataset.name, episode_index))
+        if options is not None:
+            starts, cumulative = options
+            timestep_index = int(
+                rng.choice(starts) if cumulative is None
+                else rng.choices(starts, cum_weights=cumulative, k=1)[0]
+            )
         return SampleRequest(
             group_name=group.name,
             dataset_name=dataset.name,
             task_name=task.name,
             episode_index=int(episode_index),
+            timestep_index=timestep_index,
         )
 
     def _epoch_episodes(self, candidate_count) -> list[EpochEpisode]:

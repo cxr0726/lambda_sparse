@@ -399,8 +399,13 @@ class InfiniteDataReader(IterableDataset):
                         )
                     epoch += 1
 
+            # Keep selective time draws independent of image/language augmentation RNG.
+            rng = (
+                random.Random(f"{self.sampling_seed}|{combined_shard}")
+                if self.sampler.sparse5_timesteps else random
+            )
             while True:
-                request = self.sampler.sample()
+                request = self.sampler.sample(rng)
                 meta = self.metas[request.dataset_name]
                 sample = handlers[request.dataset_name].sample_episode(
                     request.episode_index,

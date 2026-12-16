@@ -421,6 +421,7 @@ class Lambda0(PreTrainedModel):
         rtc_no_prefix_probability: float = 0.5,
         action_expert_noise_samples: int = 1,
         noise_seed: int | None = None,
+        sparse5_block_weights: bool = False,
     ) -> dict[str, torch.Tensor]:
         encoded = self.forward_vlm(
             input_ids=input_ids,
@@ -551,6 +552,7 @@ class Lambda0(PreTrainedModel):
             action_space_id,
             action_valid_mask & ~prefix_mask.unsqueeze(-1),
             self.action_space.specs,
+            sparse5_block_weights=sparse5_block_weights,
         )
 
     @torch.no_grad()
@@ -570,7 +572,7 @@ class Lambda0(PreTrainedModel):
         aux_image_owner: torch.LongTensor | None = None,
         steps: int = 10,
         num_samples: int = 1,
-        generator: torch.Generator | None = None,
+        generator: torch.Generator | list[torch.Generator] | None = None,
         action_prefix: torch.Tensor | None = None,
         prefix_lengths: torch.LongTensor | None = None,
     ) -> torch.Tensor:
@@ -704,12 +706,22 @@ class Lambda0(PreTrainedModel):
                 "auxiliary_mask": repeat_batch(encoded["auxiliary_mask"]),
             }
             batch_size *= num_samples
-        initial_noise = torch.randn(
-            action.shape,
-            dtype=action.dtype,
-            device=action.device,
-            generator=generator,
-        )
+        if isinstance(generator, list):
+            if len(generator) != observation_batch_size or num_samples != 1:
+                raise ValueError("Independent generators require one per observation and num_samples=1.")
+            # Match the padded noise tensor of each standalone request. Generating
+            # [B,T,D] from one RNG would depend on other robots and their order.
+            initial_noise = torch.cat([
+                torch.randn((1, *action.shape[1:]), dtype=action.dtype, device=action.device, generator=g)
+                for g in generator
+            ])
+        else:
+            initial_noise = torch.randn(
+                action.shape,
+                dtype=action.dtype,
+                device=action.device,
+                generator=generator,
+            )
         action = torch.where(prefix_mask.unsqueeze(-1), padded_prefix, initial_noise)
         steps = max(1, int(steps))
         for step in range(steps, 0, -1):

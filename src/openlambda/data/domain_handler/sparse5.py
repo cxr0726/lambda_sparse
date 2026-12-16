@@ -17,6 +17,7 @@ from lambda0.data.normalization import DatasetNormalizer
 from lambda0.models.action_specs import get_action_space_spec
 
 from .base import DomainHandler
+from ..sparse5_recovery import SamplingWeights, SelectiveTimeline
 from ..video import decode
 
 ACTION_SPACE = "robot_partymimic_sparse5"
@@ -161,6 +162,23 @@ def _parquet_path(meta, episode_index: int) -> Path:
     )
 
 
+def sparse5_timestep_distribution(meta, item):
+    """Prepare the selective IID draw once using commands only, before any video IO."""
+    timeline = SelectiveTimeline.from_metadata(meta, item)
+    if timeline is None:
+        return None
+    path = _parquet_path(meta, int(item["episode_index"]))
+    table = pq.read_table(
+        path, columns=["cmd.ref_kp_pose_w", "cmd.hand_action"],
+        memory_map=True, use_threads=False,
+    )
+    cmd = _list_col(table["cmd.ref_kp_pose_w"], 42, "cmd.ref_kp_pose_w")
+    hand = _list_col(table["cmd.hand_action"], 2, "cmd.hand_action")
+    return timeline.distribution(
+        cmd.reshape(len(table), 6, 7), hand, SamplingWeights(**meta.get("sparse5_sampling", {}))
+    )
+
+
 def l9_training_windows(meta, item) -> tuple[range, range]:
     """Return pre-close and repeated terminal command starts, in episode-local ticks."""
     path = _parquet_path(meta, int(item["episode_index"]))
@@ -288,7 +306,7 @@ def load_sparse5_anchored_rows(
 
 
 class Sparse5EpisodeHandler(DomainHandler):
-    """Emit 34D G1 proprio and 50x53D hybrid-anchored Sparse5 actions from Parquet+MP4."""
+    """Emit 46D G1 proprio and 50x53D hybrid-anchored Sparse5 actions from Parquet+MP4."""
 
     def __init__(self, meta: dict[str, Any], num_views: int) -> None:
         super().__init__(meta, num_views)
@@ -302,6 +320,7 @@ class Sparse5EpisodeHandler(DomainHandler):
                 f"Sparse5EpisodeHandler requires {ACTION_SPACE} ({PROPRIO_DIM}D/{ACTION_DIM}D), got {self.spec}."
             )
         self.root = Path(str(meta["root_path"]))
+        self.timelines: dict[int, SelectiveTimeline | None] = {}
         self.video_key = str(meta.get("video_key", "observation.images.ego_view"))
         self.task_map: dict[int, str] = {}
         tasks_file = self.root / "meta" / "tasks.jsonl"
@@ -332,8 +351,15 @@ class Sparse5EpisodeHandler(DomainHandler):
             )
 
     def _episode_entry(self, traj_idx: int) -> dict[str, Any]:
-        episodes = self.meta.get("_episodes", self.meta["datalist"])
+        episodes = self.meta["_episodes"] if "_episodes" in self.meta else self.meta["datalist"]
         return episodes[traj_idx]
+
+    def _timeline(self, index: int) -> SelectiveTimeline | None:
+        if index not in self.timelines:
+            self.timelines[index] = SelectiveTimeline.from_metadata(
+                self.meta, self._episode_entry(index)
+            )
+        return self.timelines[index]
 
     def _load_episode(self, traj_idx: int):
         item = self._episode_entry(traj_idx)
@@ -345,7 +371,10 @@ class Sparse5EpisodeHandler(DomainHandler):
             episode_index=episode_index,
             video_key=self.video_key,
         )
-        return item, video_path, load_sparse5_parquet(parquet_path)
+        data = load_sparse5_parquet(parquet_path)
+        if len(data["proprio"]) != item["length"]:
+            raise ValueError(f"Wrong number of observations in {parquet_path}.")
+        return item, video_path, data
 
     def _instruction_at(
         self,
@@ -377,6 +406,8 @@ class Sparse5EpisodeHandler(DomainHandler):
     ) -> int:
         if num_actions <= 0:
             raise ValueError("num_actions must be positive.")
+        if self._timeline(episode_index) is not None:
+            raise ValueError("Selective Sparse5 timesteps require hierarchical_iid sampling.")
         return max(0, int(self._episode_entry(episode_index)["length"]))
 
     def _build_sample(
@@ -388,8 +419,11 @@ class Sparse5EpisodeHandler(DomainHandler):
         instruction: str,
         num_actions: int,
         image_aug,
+        timeline: SelectiveTimeline | None = None,
     ) -> dict[str, Any]:
-        frame_count = len(data["proprio"])
+        # Clamp before anchoring. Never even encode the first action of the
+        # following controller or the replay-only preview as a training label.
+        frame_count = len(data["proprio"]) if timeline is None else timeline.stop(index)
         raw_indices = np.arange(index, index + num_actions, dtype=np.int64)
         in_episode = raw_indices < frame_count
         clamped = np.minimum(raw_indices, frame_count - 1)
@@ -450,12 +484,24 @@ class Sparse5EpisodeHandler(DomainHandler):
         frame_count = len(data["proprio"])
         if frame_count < 1:
             return None
+        timeline = self._timeline(episode_index)
         if sample_index is None:
-            index = random.randrange(frame_count)
+            if timeline is None:
+                index = random.randrange(frame_count)
+            else:
+                # Standalone handler use. The normal IID loader supplies the
+                # exact sampled tick and never resamples inside the handler.
+                starts, probs = timeline.distribution(
+                    data["cmd_ref_kp"], data["cmd_hand"],
+                    SamplingWeights(**self.meta.get("sparse5_sampling", {})),
+                )
+                index = int(random.choices(starts, weights=probs, k=1)[0])
         else:
             index = int(sample_index)
             if not 0 <= index < frame_count:
                 raise IndexError(f"Sample index {index} outside [0,{frame_count - 1}).")
+        if timeline is not None:
+            timeline.stop(index)
         frame = decode(video_path, [index])[0]
         instruction = self._instruction_at(item, data["task_index"], index, lang_aug_map)
         return self._build_sample(
@@ -465,6 +511,7 @@ class Sparse5EpisodeHandler(DomainHandler):
             instruction=instruction,
             num_actions=num_actions,
             image_aug=image_aug,
+            timeline=timeline,
         )
 
     def iter_episode(
@@ -481,6 +528,7 @@ class Sparse5EpisodeHandler(DomainHandler):
         frame_count = len(data["proprio"])
         if frame_count < 1:
             return
+        timeline = self._timeline(traj_idx)
         container = av.open(str(video_path), options={"threads": "2"})
         decoded = 0
         try:
@@ -488,6 +536,8 @@ class Sparse5EpisodeHandler(DomainHandler):
                 decoded = index + 1
                 if index >= frame_count:
                     break
+                if timeline is not None and not timeline.target_end[index]:
+                    continue
                 instruction = self._instruction_at(
                     item, data["task_index"], index, lang_aug_map
                 )
@@ -498,6 +548,7 @@ class Sparse5EpisodeHandler(DomainHandler):
                     instruction=instruction,
                     num_actions=num_actions,
                     image_aug=image_aug,
+                    timeline=timeline,
                 )
         finally:
             container.close()
@@ -521,6 +572,9 @@ class Sparse5EpisodeHandler(DomainHandler):
         frame_count = len(data["proprio"])
         if frame_count < 1:
             return
+        timeline = self._timeline(episode_index)
+        valid = range(frame_count) if timeline is None else np.flatnonzero(timeline.target_end)
+        frame_count = len(valid)
         sample_count = min(samples_per_episode, frame_count)
         offsets = np.minimum(
             (
@@ -530,7 +584,7 @@ class Sparse5EpisodeHandler(DomainHandler):
             ).astype(np.int64),
             frame_count - 1,
         )
-        indices = [int(offset) for offset in offsets]
+        indices = [int(valid[offset]) for offset in offsets]
         frames = decode(video_path, indices)
         for index, frame in zip(indices, frames, strict=True):
             instruction = self._instruction_at(item, data["task_index"], index, None)
@@ -541,6 +595,7 @@ class Sparse5EpisodeHandler(DomainHandler):
                 instruction=instruction,
                 num_actions=num_actions,
                 image_aug=image_aug,
+                timeline=timeline,
             )
 
 
@@ -558,5 +613,6 @@ __all__ = [
     "encode_sparse5_chunk",
     "load_sparse5_anchored_rows",
     "load_sparse5_parquet",
+    "sparse5_timestep_distribution",
     "sparse5_valid_action_row_count",
 ]

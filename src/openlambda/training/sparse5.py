@@ -2,10 +2,46 @@
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
 
-from ..models.action_specs import ROBOT_PARTYMIMIC_SPARSE5
+from ..models.action_specs import (
+    ROBOT_PARTYMIMIC_SPARSE5,
+    action_space_specs_from_config,
+)
+from ..runtime.paths import resolve_path
+
+
+def validate_sparse5_warm_start(model_path, model_config, bundle, settings):
+    """Require the existing 53D head and identical frozen transforms in both pools."""
+    spec = ROBOT_PARTYMIMIC_SPARSE5
+    specs = action_space_specs_from_config(model_config.get("action_space_specs", []))
+    if specs.get(spec.id) != spec:
+        raise ValueError("Sparse5 warm start requires a trained 53D head in the source checkpoint.")
+    if settings["rtc_max_delay"]:
+        raise ValueError("Sparse5 recovery training requires rtc=false.")
+
+    def transform(path):
+        stats = json.loads(path.read_text())
+        stats.pop("dataset_name", None)
+        if stats.get("action_space") != spec.name or not stats.get("action") or not stats.get("proprio"):
+            raise ValueError(f"Expected Sparse5 action and proprio statistics in {path}")
+        return stats
+
+    files = sorted((model_path / "data_bundle" / "stats").glob("*.json"))
+    if not files:
+        raise ValueError("Sparse5 warm start needs the original posttrain data_bundle/stats.")
+    frozen = transform(files[0])
+    for path in files[1:]:
+        if transform(path) != frozen:
+            raise ValueError("The original Sparse5 datasets must share their normalization.")
+    for split in ("train", "validation"):
+        for path in (bundle / split).glob("*.json"):
+            meta = json.loads(path.read_text())
+            stats = resolve_path(meta["normalization_path"], path.parent)
+            if transform(stats) != frozen:
+                raise ValueError(f"Sparse5 normalization differs from the starting checkpoint: {stats}")
 
 
 def validate_sparse5_settings(settings):

@@ -7,7 +7,16 @@ from collections.abc import Mapping
 import torch
 import torch.nn.functional as F
 
-from .action_specs import ACTION_SPACE_SPECS, ActionSpaceSpec
+from .action_specs import ACTION_SPACE_SPECS, ROBOT_PARTYMIMIC_SPARSE5, ActionSpaceSpec
+
+# Multipliers per valid scalar. hand_action contains both closure commands.
+DEFAULT_SPARSE5_BLOCK_WEIGHTS = {
+    "left_wrist_pos": 2.5,
+    "right_wrist_pos": 2.5,
+    "left_wrist_rot6d": 1.5,
+    "right_wrist_rot6d": 1.5,
+    "hand_action": 8.0,
+}
 
 
 def compute_heterogeneous_loss(
@@ -16,8 +25,10 @@ def compute_heterogeneous_loss(
     action_space_id: torch.Tensor,
     valid_mask: torch.Tensor | None = None,
     action_space_specs: Mapping[int, ActionSpaceSpec] | None = None,
+    *,
+    sparse5_block_weights: bool = False,
 ) -> dict[str, torch.Tensor]:
-    """Mean over valid scalar targets; blocks are diagnostics, not weights."""
+    """Mean over valid scalar targets. Keep per-block metrics in raw MSE units."""
     if predicted.shape != target.shape or predicted.ndim != 3:
         raise ValueError("predicted and target must have the same shape [B,T,D].")
     # Accumulate counts and squared errors in FP32 even under BF16 autocast.
@@ -46,6 +57,11 @@ def compute_heterogeneous_loss(
             ids == space_id, as_tuple=False
         ).squeeze(-1)
         spec = specs[space_id]
+        block_weights = (
+            DEFAULT_SPARSE5_BLOCK_WEIGHTS
+            if sparse5_block_weights and spec == ROBOT_PARTYMIMIC_SPARSE5
+            else {}
+        )
         pred_group = predicted.index_select(0, sample_indices)
         target_group = target.index_select(0, sample_indices)
         mask_group = valid_mask.index_select(0, sample_indices)
@@ -66,13 +82,17 @@ def compute_heterogeneous_loss(
                 block_sum[valid_samples] / block_count[valid_samples]
             )
             original_indices = sample_indices[valid_samples]
+            numerator = block_sum[valid_samples]
+            denominator = block_count[valid_samples].to(predicted.dtype)
+            if block.name in block_weights:
+                weight = block_weights[block.name]
+                numerator = numerator * weight
+                denominator = denominator * weight
             sample_loss_sum = sample_loss_sum.index_add(
-                0, original_indices, block_sum[valid_samples]
+                0, original_indices, numerator
             )
             sample_weight_sum = sample_weight_sum.index_add(
-                0,
-                original_indices,
-                block_count[valid_samples].to(predicted.dtype),
+                0, original_indices, denominator
             )
             metrics[f"loss/{spec.name}/{block.name}"] = (
                 block_per_sample.mean().detach()

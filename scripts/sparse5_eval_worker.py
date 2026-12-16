@@ -7,6 +7,8 @@ completely isolated with <0.5 ms IPC overhead and zero TCP port conflicts.
 
 Wire protocol (both directions):
   [4-byte big-endian uint32 header_len][UTF-8 JSON header][optional raw payload bytes]
+  predict_batch uses seeds[B], proprio46[B,46] and raw uint8 RGB[B,H,W,3].
+  Rows share the instruction and ODE step count. Output is float32[B,50,53].
 All diagnostic logging goes strictly to stderr.
 """
 
@@ -99,6 +101,12 @@ class _MockPolicy:
             action[:, 44] = 0.05
         return action.astype(np.float32), (time.perf_counter() - t0) * 1000.0
 
+    def predict_batch(self, rgb, proprio46, instruction, *, ode_steps, seeds):
+        action, ms = self.predict(
+            rgb[0], proprio46[0], instruction, ode_steps=ode_steps, seed=seeds[0]
+        )
+        return np.repeat(action[None], len(seeds), axis=0), ms
+
 
 class _Lambda0Sparse5Policy:
     """Synchronous non-RTC Lambda0 id=6 (46D dual-path proprio -> 50x53D) inference wrapper."""
@@ -162,7 +170,6 @@ class _Lambda0Sparse5Policy:
         self.embodiment_id = torch.tensor([1], dtype=torch.long, device=self.device)
         self.image_mask = torch.ones((1, 1), dtype=torch.bool)
 
-    @torch.no_grad()
     def predict(
         self,
         rgb: np.ndarray,
@@ -172,26 +179,40 @@ class _Lambda0Sparse5Policy:
         ode_steps: int,
         seed: int,
     ) -> tuple[np.ndarray, float]:
-        t0 = time.perf_counter()
-        if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8:
-            raise ValueError(f"Expected uint8 (H, W, 3) RGB frame, got {rgb.shape} {rgb.dtype}")
-        p46 = np.asarray(proprio46, dtype=np.float32).reshape(-1)
-        if p46.shape != (46,) or not np.isfinite(p46).all():
-            raise ValueError(f"Expected finite 46D HUMANO-order proprio, got {p46.shape}")
+        actions, ms = self.predict_batch(
+            rgb[None], np.asarray(proprio46).reshape(1, -1), instruction,
+            ode_steps=ode_steps, seeds=[int(seed)],
+        )
+        return actions[0], ms
 
-        valid46 = np.ones(46, dtype=bool)
-        p46_norm = self.normalizer.normalize_proprio(p46, valid46)
-        proprio_pad = torch.zeros((1, self.max_proprio_dim), dtype=torch.float32)
-        proprio_pad[0, :46] = torch.from_numpy(p46_norm)
-        proprio_mask = torch.zeros((1, self.max_proprio_dim), dtype=torch.bool)
-        proprio_mask[0, :46] = True
+    @torch.no_grad()
+    def predict_batch(
+        self,
+        rgb: np.ndarray,
+        proprio46: np.ndarray,
+        instruction: str,
+        *,
+        ode_steps: int,
+        seeds: list[int],
+    ) -> tuple[np.ndarray, float]:
+        t0 = time.perf_counter()
+        n = len(seeds)
+        if not n or rgb.ndim != 4 or rgb.shape[0] != n or rgb.shape[-1] != 3 or rgb.dtype != np.uint8:
+            raise ValueError("Expected one uint8 (H, W, 3) RGB frame per seed.")
+        p46 = np.asarray(proprio46, dtype=np.float32)
+        if p46.shape != (n, 46) or not np.isfinite(p46).all():
+            raise ValueError(f"Expected finite ({n}, 46) HUMANO-order proprio, got {p46.shape}")
+        proprio_pad = torch.zeros((n, self.max_proprio_dim), dtype=torch.float32)
+        proprio_pad[:, :46] = torch.from_numpy(self.normalizer.normalize_proprio(p46))
+        proprio_mask = torch.zeros_like(proprio_pad, dtype=torch.bool)
+        proprio_mask[:, :46] = True
 
         # Exact CHW [0, 1] float32 image layout matching InfiniteDataReader -> Lambda0Processor
-        img_chw = torch.from_numpy(rgb.copy(order="C")).permute(2, 0, 1).float() / 255.0
+        img_chw = torch.from_numpy(rgb.copy(order="C")).permute(0, 3, 1, 2).float() / 255.0
         mm = self.processor.prepare_batch(
-            [img_chw.unsqueeze(0)],
-            self.image_mask,
-            [instruction],
+            img_chw.unsqueeze(1),
+            self.image_mask.expand(n, 1),
+            [instruction] * n,
             proprio=proprio_pad,
             proprio_valid_mask=proprio_mask,
             state_conditioning_mode=self.state_mode,
@@ -204,11 +225,10 @@ class _Lambda0Sparse5Policy:
         }
         gen_inputs["proprio"] = proprio_pad.to(device=self.device)
         gen_inputs["proprio_valid_mask"] = proprio_mask.to(device=self.device)
-        gen_inputs["action_space_id"] = self.action_space_id
-        gen_inputs["embodiment_id"] = self.embodiment_id
+        gen_inputs["action_space_id"] = self.action_space_id.expand(n)
+        gen_inputs["embodiment_id"] = self.embodiment_id.expand(n)
 
-        gen = torch.Generator(device=self.device)
-        gen.manual_seed(int(seed))
+        generators = [torch.Generator(device=self.device).manual_seed(seed) for seed in seeds]
         autocast_ctx = (
             torch.amp.autocast("cuda", dtype=torch.bfloat16)
             if self.device.type == "cuda"
@@ -220,13 +240,35 @@ class _Lambda0Sparse5Policy:
                 **gen_inputs,
                 steps=int(ode_steps),
                 num_samples=1,
-                generator=gen,
+                generator=generators[0] if n == 1 else generators,
             )
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
-        pred_norm = pred[0, :, :53].detach().float().cpu().numpy()
+        pred_norm = pred[:, :, :53].detach().float().cpu().numpy()
         pred_phys = self.normalizer.denormalize_action(pred_norm).astype(np.float32)
         return pred_phys, (time.perf_counter() - t0) * 1000.0
+
+
+def _predict_packet(policy, header, payload, default_steps):
+    height, width = int(header["height"]), int(header["width"])
+    if min(height, width) <= 0:
+        raise ValueError("RGB dimensions must be positive.")
+    rgb = np.frombuffer(payload, dtype=np.uint8)
+    p46 = np.asarray(header["proprio46"], dtype=np.float32)
+    instruction = str(header["instruction"])
+    steps = int(header.get("ode_steps", default_steps))
+    if header["cmd"] == "predict":
+        return policy.predict(
+            rgb.reshape(height, width, 3), p46, instruction, ode_steps=steps, seed=int(header.get("seed", 0))
+        )
+    seeds = header["seeds"]
+    if not isinstance(seeds, list) or not seeds or any(type(s) is not int for s in seeds):
+        raise ValueError("predict_batch requires a nonempty integer seeds array.")
+    if p46.shape != (len(seeds), 46) or not np.isfinite(p46).all():
+        raise ValueError("predict_batch requires one finite 46D proprio row per seed.")
+    return policy.predict_batch(
+        rgb.reshape(len(seeds), height, width, 3), p46, instruction, ode_steps=steps, seeds=seeds
+    )
 
 
 def main() -> None:
@@ -327,17 +369,12 @@ def main() -> None:
         if cmd == "shutdown":
             _write_packet(stdout, {"status": "bye"})
             break
-        if cmd == "predict":
-            h = int(header["height"])
-            w = int(header["width"])
-            rgb = np.frombuffer(payload, dtype=np.uint8).reshape(h, w, 3)
-            p46 = np.asarray(header["proprio46"], dtype=np.float32)
-            instruction = str(header["instruction"])
-            ode_steps = int(header.get("ode_steps", args.ode_steps))
-            seed = int(header.get("seed", 0))
-            action_50x53, infer_ms = policy.predict(
-                rgb, p46, instruction, ode_steps=ode_steps, seed=seed
-            )
+        if cmd in ("predict", "predict_batch"):
+            try:
+                actions, infer_ms = _predict_packet(policy, header, payload, args.ode_steps)
+            except (KeyError, ValueError, TypeError, OverflowError) as exc:
+                _write_packet(stdout, {"status": "error", "message": str(exc)})
+                continue
             vram_gb = (
                 round(torch.cuda.max_memory_allocated(policy.device) / (1024**3), 3)
                 if not args.mock_policy and policy.device.type == "cuda"
@@ -349,9 +386,9 @@ def main() -> None:
                     "status": "ok",
                     "infer_ms": round(infer_ms, 2),
                     "vram_gb": vram_gb,
-                    "shape": [50, 53],
+                    "shape": list(actions.shape),
                 },
-                payload=np.ascontiguousarray(action_50x53, dtype=np.float32).tobytes(),
+                payload=np.ascontiguousarray(actions, dtype=np.float32).tobytes(),
             )
         else:
             _write_packet(stdout, {"status": "error", "message": f"Unknown cmd: {cmd}"})

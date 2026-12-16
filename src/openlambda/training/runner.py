@@ -7,7 +7,11 @@ from importlib.resources import files
 from pathlib import Path
 
 from ..runtime.paths import model_reference, resolve_path
-from .sparse5 import configure_sparse5_training, validate_sparse5_settings
+from .sparse5 import (
+    configure_sparse5_training,
+    validate_sparse5_settings,
+    validate_sparse5_warm_start,
+)
 
 
 def batch_layout(global_batch, micro_batch, world_size):
@@ -151,7 +155,7 @@ def validate_settings(settings):
         raise ValueError("min_lr_ratio must be <= 1.")
     for key in ("gradient_checkpointing", "action_expert_gradient_checkpointing", "require_fast_linear_attention",
                 "fused_optimizer", "ddp_find_unused_parameters", "allow_world_size_change", "deterministic",
-                "freeze_vlm", "spatial_image_aug", "l9_checkpoint_eval", "cudnn_benchmark"):
+                "freeze_vlm", "spatial_image_aug", "l9_checkpoint_eval", "cudnn_benchmark", "sparse5_block_weights"):
         if key in settings and not isinstance(settings[key], bool):
             raise ValueError(f"training.{key} must be a JSON boolean.")
     betas = settings["betas"]
@@ -192,7 +196,7 @@ def resolve_experiment(cli):
     # Algorithmic contracts remain fixed; optimizer/system knobs are explicit.
     allowed_overrides = {"image_max_pixels", "spatial_image_aug", "learning_rate", "vlm_lr_coef", "conditioning_lr_coef", "weight_decay", "betas",
                          "max_grad_norm", "iters", "warmup_steps", "new_module_warmup_steps", "min_lr_ratio", "ema_decay",
-                         "freeze_vlm", "vlm_lora", "proprio_augmentation", "sparse5_static_tail_weight", "l9_checkpoint_eval",
+                         "freeze_vlm", "vlm_lora", "proprio_augmentation", "sparse5_static_tail_weight", "sparse5_block_weights", "l9_checkpoint_eval",
                          "validation_interval", "validation_samples_per_episode", "validation_max_batches",
                          "validation_action_chunk_steps", "save_interval", "log_interval", "num_workers",
                          "gradient_checkpointing", "action_expert_gradient_checkpointing", "mixed_precision",
@@ -208,10 +212,12 @@ def resolve_experiment(cli):
         raise ValueError("prediction_type must be x0 or velocity.")
     settings["prediction_type"] = prediction_type
     initialization = option("initialization", "midtrain" if stage == "posttrain" else "auto")
-    if initialization not in ("auto", "vlm", "midtrain"):
-        raise ValueError("initialization must be auto, vlm, or midtrain.")
+    if initialization not in ("auto", "vlm", "midtrain", "posttrain"):
+        raise ValueError("initialization must be auto, vlm, midtrain, or posttrain.")
     if stage == "posttrain" and initialization == "auto":
-        raise ValueError("Posttrain initialization must explicitly be vlm or midtrain.")
+        raise ValueError("Posttrain initialization must explicitly be vlm, midtrain, or posttrain.")
+    if initialization == "posttrain" and stage != "posttrain":
+        raise ValueError("Posttrain weights are only supported for posttraining.")
     settings["initialization"] = initialization
     midtrain_weight_source = option("midtrain_weight_source", "ema")
     if midtrain_weight_source not in ("ema", "raw"):
@@ -283,9 +289,24 @@ def resolve_experiment(cli):
             parent_config = json.loads((provenance_root / "training_config.json").read_text())
             if parent_config.get("release_stage") != "midtrain":
                 raise ValueError("Initialization was not produced by midtraining.")
+        elif initialization == "posttrain":
+            # Read the dense published policy, including the previous round's
+            # folded adapters. The engine installs one fresh zero-delta LoRA.
+            if model_config.get("model_type") != "lambda0" or not (model_path / "training_config.json").is_file():
+                raise ValueError("Posttrain initialization requires a local published Lambda0 checkpoint.")
+            parent = json.loads((model_path / "training_config.json").read_text())
+            if parent.get("release_stage") != "posttrain" or parent.get("initialization") == "posttrain":
+                raise ValueError("Use the original round-0 posttrain policy, not a subsequent recovery round.")
+            if settings.get("reset_action_space_ids"):
+                raise ValueError("Posttrain warm start cannot reset action projections.")
+            for field in ("num_domains", "num_actions", "use_proprio", "state_conditioning_mode", "state_discrete_bins"):
+                if field in settings and settings[field] != model_config.get(field):
+                    raise ValueError(f"Posttrain warm start cannot change {field}.")
         sampling = manifest.get("sampling") or {"strategy": "frame_uniform"}
     from ..data.bundle import verify_bundle
     verify_bundle(data, data_root, sampling)
+    if initialization == "posttrain" and settings.get("trainable_action_space_ids") == [6]:
+        validate_sparse5_warm_start(model_path, model_config, data, settings)
     validation = bool(list((data / "validation").glob("*.json")))
     resume = option("resume", "none")  # Never silently resume an unrelated output.
     if resume not in ("auto", "none"):
@@ -313,7 +334,7 @@ def main(argv=None):
                         help="Run 50 full + 25 P1-A train rollouts synchronously after each save.")
     parser.add_argument("--rtc", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--prediction-type", choices=("x0", "velocity"))
-    parser.add_argument("--initialization", choices=("vlm", "midtrain", "auto"))
+    parser.add_argument("--initialization", choices=("vlm", "midtrain", "posttrain", "auto"))
     parser.add_argument("--check-only", action="store_true")
     cli = parser.parse_args(argv)
     resolved = resolve_experiment(cli)

@@ -987,6 +987,10 @@ def load_training_checkpoint(
             stored_batch = stored_config.get("batch_size")
     if stored_config.get("vlm_lora") != getattr(args, "vlm_lora", None):
         raise ValueError("Resume checkpoint vlm_lora settings differ. Use a separate output for this experiment.")
+    if stored_config.get("sparse5_block_weights", False) != getattr(args, "sparse5_block_weights", False):
+        raise ValueError("Resume checkpoint sparse5_block_weights differ.")
+    if getattr(args, "initialization", None) == "posttrain" and stored_config.get("initialization") != "posttrain":
+        raise ValueError("Resume only a checkpoint from this round. Set model to the starting policy and resume=none.")
     current_batch = getattr(args, "batch_size", None)
     if stored_batch is not None and current_batch is not None:
         preserved_batch = (
@@ -1048,6 +1052,17 @@ def _publish_policy(policy, path: Path, args) -> None:
     policy.save_pretrained(path, safe_serialization=True, **kwargs)
 
 
+def _copy_release_bundle(manifest: Path, destination: Path) -> None:
+    """Keep recovery metadata portable without copying the RGB/Parquet payload per checkpoint."""
+    root = manifest.parent
+    recovery = "recovery" in json.loads(manifest.read_text())
+
+    def ignore_payload(directory, names):
+        return {"videos", "data"}.intersection(names) if Path(directory) == root else set()
+
+    shutil.copytree(root, destination, ignore=ignore_payload if recovery else None)
+
+
 def save_training_checkpoint(
     accelerator: Accelerator,
     model,
@@ -1076,8 +1091,7 @@ def save_training_checkpoint(
         _publish_policy(online_model, temporary_dir, args)
         processor.save_pretrained(temporary_dir)
         if args.release_data_manifest:
-            bundle = Path(args.release_data_manifest).parent
-            shutil.copytree(bundle, temporary_dir / "data_bundle")
+            _copy_release_bundle(Path(args.release_data_manifest), temporary_dir / "data_bundle")
         _write_json_atomic(temporary_dir / "training_config.json", vars(args))
         from lambda0.runtime.environment import environment
         _write_json_atomic(temporary_dir / "environment.json", environment())
@@ -1604,6 +1618,7 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
                 loss_dict = model(
                     **inputs,
                     rtc_max_delay=args.rtc_max_delay,
+                    sparse5_block_weights=getattr(args, "sparse5_block_weights", False),
                     action_expert_noise_samples=(
                         args.action_expert_noise_samples
                     ),

@@ -1,5 +1,38 @@
 # L-9 P1-A 训练
 
+## 模块三恢复混训
+
+[Round 1 配置](sparse5_lora32_recovery_round1.train.json) 以已发布的 LoRA32 30k 完整权重为基座。保留 Sparse5 动作头，重新初始化增量适配器和优化器。冻结视觉端与 merger，训练语言 LoRA、动作专家及对应条件和动作头。学习率 3e-5，单卡微批 2，累积 16 次，总批量 32，非 RTC。内置验证间隔 500 步，保存间隔 1,000 步，未启用附加仿真评估。
+
+将 PartyMimic 的 `data_vla/l9_v2_new` 作为 `data/l9_v2_new`，保留原完整轨、P1-A 和 `l9_recovery_round1` 三个数据目录。使用恢复导出器产生的混合清单和基座统计量，不重新运行统计估计。检查点仅携带元数据，恢复视频和 Parquet 从同一数据根目录读取。
+
+```bash
+config=configs/lambda0/posttrain/partymimic_l9/sparse5_lora32_recovery_round1.train.json
+.venv/bin/lambda0 train --config "$config" --check-only
+.venv/bin/python scripts/check_sparse5_recovery.py \
+  --bundle data/l9_v2_new/l9_recovery_round1 \
+  --reference-bundle outputs/l9_v2_p1a_sparse5_posttrain_lora32/ckpt-30000/data_bundle \
+  --expected-recovery 0.30 --num-workers 2 --batches 64
+# 开始新一轮时运行
+# .venv/bin/lambda0 train --config "$config"
+```
+
+### 原示范保留自然帧比例，恢复数据按轨迹均匀抽取
+
+旧 LoRA32 30k 的 `training_config.json` 记录 `frame_uniform`。它的训练清单共有 161,031 个合法动作块起点，全部等概率。完整示范比 P1-A 片段长，原有两组的概率由起点数决定。下表是设计概率，单批抽样会波动。
+
+| 训练来源 | 轨迹数 | 旧版可采起点 | 旧版起点概率 | 混训起点概率 |
+| --- | ---: | ---: | ---: | ---: |
+| 完整示范 | 99 | 124,673 | 77.4217% | 54.1952% |
+| P1-A 片段 | 98 | 36,358 | 22.5783% | 15.8048% |
+| 恢复轨迹 | 50 | — | — | 30% |
+
+新清单的 `hierarchical_iid` 首先以 70% 和 30% 选择原示范组或恢复组。原示范组设置 `episode.mode=valid_frames`，两数据集权重分别取 124,673 和 36,358，集内每条轨迹的权重取其合法起点数，再从该轨迹均匀选起点。每个原起点概率为 `0.70 / 161031`。审计命令逐一核对原起点、条件概率和冻结的归一化统计量。
+
+恢复组使用 `episode.mode=uniform`。每条恢复轨迹概率为 `0.30 / 50 = 0.60%`，相当于混训中原 197 条平均概率的 `(0.30 / 50) / (0.70 / 197) ≈ 1.69` 倍。相对完整示范或 P1-A 各自的组内单轨平均值，分别为 1.10 和 3.72 倍。
+
+恢复轨的采样和截断按 `repair_spans` 在原时间轴上执行。跳过首个接管前缀、中间失败的学生段、末尾预览，教师段末尾只允许至少 5 拍有效的起点。FM 仅供诊断。配置的 53 维加权损失对两组生效，按有效标量权重归一。因有效动作块长度不同，30% 的起点概率不保证 30% 的有效监督行或梯度贡献。
+
 ## 冻结 ViT，语言主干 LoRA，最多 30k 步
 
 [r32 配置](sparse5_midtrain100k_lora_r32_p1a.train.json) 和 [r16 对照](sparse5_midtrain100k_lora_p1a.train.json) 从原始 `lambda0-midtrain-100k` 开始。单卡每批 4 条，累积 8 次，有效批量 32。沿用 P1-A 全量 20k 实验的种子 297、197 条训练数据、全局均匀帧采样、颜色增强和 4 份流噪声。关闭空间裁切、旋转、本体扰动和 RTC。VLM 梯度检查点关闭，动作专家梯度检查点开启。
