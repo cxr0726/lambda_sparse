@@ -1009,6 +1009,8 @@ def load_training_checkpoint(
         raise ValueError("Resume checkpoint vlm_lora settings differ. Use a separate output for this experiment.")
     if stored_config.get("sparse5_block_weights", False) != getattr(args, "sparse5_block_weights", False):
         raise ValueError("Resume checkpoint sparse5_block_weights differ.")
+    if stored_config.get("sparse5_regrasp_entry_share", 0) != getattr(args, "sparse5_regrasp_entry_share", 0):
+        raise ValueError("Resume checkpoint sparse5_regrasp_entry_share differs.")
     if getattr(args, "initialization", None) == "posttrain" and stored_config.get("initialization") != "posttrain":
         raise ValueError("Resume only a checkpoint from this round. Set model to the starting policy and resume=none.")
     current_batch = getattr(args, "batch_size", None)

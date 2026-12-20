@@ -24,6 +24,7 @@ from lambda0.data.domain_handler.sparse5 import (
 from lambda0.data.heterogeneous_collator import HeterogeneousActionCollator
 from lambda0.data.hierarchical_sampling import HierarchicalSampler
 from lambda0.data.sparse5_recovery import SamplingWeights, SelectiveTimeline
+from lambda0.training.sparse5 import configure_sparse5_training, validate_sparse5_settings
 
 
 def make_commands(n):
@@ -242,6 +243,93 @@ class Sparse5ReaderTest(unittest.TestCase):
             "image_aug": lambda _: torch.zeros(3, 32, 32),
             "lang_aug_map": None,
         }
+
+    def _miss_reader(self):
+        # The hand opens below 0.5 at t=41. Its measured response is later.
+        # First student closure at 7, confirmed empty at 18, teacher from 36.
+        segment = dict(
+            stage_id="apple", rung="post_miss", first_close_t=7, fork_t=18,
+            supervision_t=36, takeover_t=36, reopen_t=48, reclose_t=60, handback_t=72,
+        )
+        self.item.update(
+            source_execute=25, repair_spans=[[36, 72]], segments=[segment],
+            valid_sample_indices=[*range(36, 68), *range(72, 100)],
+        )
+        (self.folder / "recovery.json").write_text(json.dumps(self.meta))
+        path = Path(self.meta["root_path"]) / "91.parquet"
+        table = pq.read_table(path)
+        hands = np.zeros((110, 2))
+        hands[7:41, 1] = 1
+        hands[60:75, 1] = 1
+        table = table.set_column(
+            table.column_names.index("cmd.hand_action"), "cmd.hand_action",
+            pa.array(hands.tolist()),
+        )
+        roles = [0] * 36 + [1] * 36 + [2] * 28 + [3] * 10
+        pq.write_table(table.append_column("meta.recovery_role", pa.array(roles)), path)
+        return InfiniteDataReader(str(self.folder), sampling_plan=self.plan)
+
+    def test_regrasp_observation_is_early_but_targets_remain_absolute(self):
+        reader = self._miss_reader()
+        key = "recovery", 0
+        base = reader.sampler.sparse5_timesteps.copy()
+        before, cdf = base[key]
+        self.assertIsNone(configure_sparse5_training(reader, {"sparse5_regrasp_entry_share": 0}))
+        np.testing.assert_array_equal(before, self.item["valid_sample_indices"])
+        config = configure_sparse5_training(reader, {"sparse5_regrasp_entry_share": 0.2})
+        self.assertEqual(config.summary["regrasp_entry_starts"], 6)
+        starts, after = reader.sampler.sparse5_timesteps[key]
+        np.testing.assert_array_equal(starts, [*range(18, 24), *range(48, 68), *range(72, 100)])
+        self.assertAlmostEqual(after[5], 0.2 * cdf[31])
+        np.testing.assert_allclose(after[-28:], cdf[-28:])
+        for name in ("p0", "p1a"):
+            self.assertIs(reader.sampler.sparse5_timesteps[name, 0], base[name, 0])
+        handler = Sparse5EpisodeHandler(reader.metas["recovery"], num_views=1)
+        for t in range(18, 24):
+            sample = handler.sample_episode(0, sample_index=t, **self.kwargs)
+            self.assertEqual(sample["proprio"][0].item(), t)
+            left = 36 - t
+            mask = sample["action_valid_mask"]
+            expected = torch.zeros_like(mask)
+            expected[left:35] = True
+            self.assertTrue(torch.equal(mask, expected))
+            self.assertFalse(sample["action"][~mask].count_nonzero())
+            self.assertTrue(torch.equal(sample["impel_valid_mask"], mask[:, 0]))
+            self.assertAlmostEqual(sample["action"][left, 0].item(), left * 0.01)
+            self.assertEqual(sample["action"][40 - t, 52], 1)
+            self.assertEqual(sample["action"][41 - t, 52], 0)
+        for t in (7, 17, 24, 35, 36, 41, 47, 68, 71, 100):
+            with self.assertRaises(ValueError):
+                handler.sample_episode(0, sample_index=t, **self.kwargs)
+        self.assertEqual(handler._timeline(0).stop(67), 72)
+        self.assertEqual(handler._timeline(0).stop(72), 100)
+        # A second reader without the option still sees the original bundle.
+        offline = InfiniteDataReader(str(self.folder), sampling_plan=self.plan)
+        np.testing.assert_array_equal(offline.sampler.sparse5_timesteps[key][0], before)
+
+    def test_bad_regrasp_contracts(self):
+        cfg = {"sparse5_regrasp_entry_share": 0.2}
+        for value in (True, -1, float("nan"), 1.0):
+            with self.assertRaises(ValueError):
+                validate_sparse5_settings({"sparse5_regrasp_entry_share": value})
+        with self.assertRaises(ValueError):
+            validate_sparse5_settings(dict(cfg, rtc_max_delay=8))
+        reader = self._miss_reader()
+        row = reader.metas["recovery"]["_episodes"][0]
+        row["source_execute"] = 15
+        with self.assertRaisesRegex(ValueError, "50/25"):
+            configure_sparse5_training(reader, cfg)
+        row["source_execute"] = 25
+        row["segments"][0]["fork_t"] = 17
+        with self.assertRaisesRegex(ValueError, "50/25"):
+            configure_sparse5_training(reader, cfg)
+        row["segments"][0]["fork_t"] = 18
+        row["segments"][0]["reopen_t"] = 39
+        with self.assertRaisesRegex(ValueError, "Reopening"):
+            configure_sparse5_training(reader, cfg)
+        row["segments"][0].update(reopen_t=48, first_close_t=6)
+        with self.assertRaisesRegex(ValueError, "before the teacher"):
+            configure_sparse5_training(reader, cfg)
 
     def test_sampler_validates_and_preserves_declared_mixture(self):
         reader = InfiniteDataReader(str(self.folder), sampling_plan=self.plan)

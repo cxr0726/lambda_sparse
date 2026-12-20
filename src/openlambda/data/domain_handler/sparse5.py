@@ -163,17 +163,31 @@ def _parquet_path(meta, episode_index: int) -> Path:
 
 
 def sparse5_timestep_distribution(meta, item):
-    """Prepare the selective IID draw once using commands only, before any video IO."""
+    """Prepare the selective IID draw from Parquet before any video IO."""
     timeline = SelectiveTimeline.from_metadata(meta, item)
     if timeline is None:
         return None
     path = _parquet_path(meta, int(item["episode_index"]))
+    cols = ["cmd.ref_kp_pose_w", "cmd.hand_action"]
+    if timeline.entry is not None:
+        cols.append("meta.recovery_role")
     table = pq.read_table(
-        path, columns=["cmd.ref_kp_pose_w", "cmd.hand_action"],
+        path, columns=cols,
         memory_map=True, use_threads=False,
     )
     cmd = _list_col(table["cmd.ref_kp_pose_w"], 42, "cmd.ref_kp_pose_w")
     hand = _list_col(table["cmd.hand_action"], 2, "cmd.hand_action")
+    if timeline.entry is not None:
+        entry = timeline.entry
+        roles = table["meta.recovery_role"].to_numpy()
+        if not (
+            np.all(roles[:entry.teacher] == 0)
+            and np.all(roles[entry.teacher:entry.handback] == 1)
+        ):
+            raise ValueError("Post-miss teacher interval disagrees with recorded frame roles.")
+        first = item["segments"][0]["first_close_t"]
+        if np.any(hand[first:entry.teacher, 1] < 0.5):
+            raise ValueError("Post-miss opening before the teacher would be unsupervised.")
     return timeline.distribution(
         cmd.reshape(len(table), 6, 7), hand, SamplingWeights(**meta.get("sparse5_sampling", {}))
     )
@@ -426,6 +440,12 @@ class Sparse5EpisodeHandler(DomainHandler):
         frame_count = len(data["proprio"]) if timeline is None else timeline.stop(index)
         raw_indices = np.arange(index, index + num_actions, dtype=np.int64)
         in_episode = raw_indices < frame_count
+        if timeline is not None:
+            # Keep image, proprio, cmd XY and measured yaw anchored at index.
+            # Mask the left prefix in place. Never shift the teacher to row zero.
+            in_episode &= raw_indices >= timeline.first_target(index)
+            if not in_episode.any():
+                raise ValueError("Action horizon ends before the first supervised tick.")
         clamped = np.minimum(raw_indices, frame_count - 1)
 
         raw_action = encode_sparse5_chunk(

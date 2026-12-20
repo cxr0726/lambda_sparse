@@ -45,6 +45,11 @@ def validate_sparse5_warm_start(model_path, model_config, bundle, settings):
 
 
 def validate_sparse5_settings(settings):
+    share = settings.get("sparse5_regrasp_entry_share", 0.0)
+    if type(share) not in (int, float) or not 0 <= share < 1:
+        raise ValueError("training.sparse5_regrasp_entry_share must be in [0,1).")
+    if share and settings.get("rtc_max_delay", 0):
+        raise ValueError("Strict 50/25 regrasp windows require rtc=false.")
     weight = settings.get("sparse5_static_tail_weight", 1.0)
     if type(weight) not in (int, float) or not 0 <= weight <= 1:
         raise ValueError("training.sparse5_static_tail_weight must be in [0,1].")
@@ -107,6 +112,36 @@ class Sparse5Training:
         return out
 
 
+def _configure_regrasp(reader, share):
+    """Replace just the post-miss time distributions before workers are launched."""
+    from ..data.domain_handler.sparse5 import CHUNK_FRAMES, sparse5_timestep_distribution
+    from ..data.sparse5_recovery import SelectiveTimeline
+
+    if reader.sampler.strategy != "hierarchical_iid" or reader.num_actions != CHUNK_FRAMES:
+        raise ValueError("Regrasp entries require hierarchical_iid sampling and 50 actions.")
+    count = starts = 0
+    for name, meta in reader.metas.items():
+        if not meta.get("sparse5_recovery") or meta["action_space"] != ROBOT_PARTYMIMIC_SPARSE5.name:
+            continue
+        # Runtime only. Do not edit the bundle or its physical valid_sample_indices.
+        meta["_regrasp_entry_share"] = share
+        for i, item in enumerate(meta["_episodes"]):
+            timeline = SelectiveTimeline.from_metadata(meta, item)
+            if timeline.entry is None:
+                continue
+            ticks, p = sparse5_timestep_distribution(meta, item)
+            reader.sampler.sparse5_timesteps[name, i] = ticks, p.cumsum()
+            count += 1
+            starts += len(timeline.entry.starts)
+    if not count:
+        raise ValueError("No confirmed post-miss episodes in this recovery bundle.")
+    return Sparse5Training({}, {}, {
+        "post_miss_episodes": count,
+        "regrasp_entry_starts": starts,
+        "regrasp_entry_share_of_teacher": share,
+    })
+
+
 def configure_sparse5_training(reader, settings) -> Sparse5Training | None:
     """Compile the train split once before DataLoader workers start. No video reads."""
     if not reader.training:
@@ -115,6 +150,11 @@ def configure_sparse5_training(reader, settings) -> Sparse5Training | None:
     cfg = settings.get("proprio_augmentation", {})
     weight = settings.get("sparse5_static_tail_weight", 1.0)
     enabled = cfg.get("enabled", False)
+    share = settings.get("sparse5_regrasp_entry_share", 0.0)
+    if share:
+        if enabled or weight != 1:
+            raise ValueError("Frame-uniform augmentations cannot be used with selective recovery.")
+        return _configure_regrasp(reader, share)
     if not enabled and weight == 1:
         return None
     from ..data.domain_handler.sparse5 import l9_training_windows

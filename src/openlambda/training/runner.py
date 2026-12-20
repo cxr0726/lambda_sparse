@@ -198,6 +198,7 @@ def resolve_experiment(cli):
     allowed_overrides = {"image_max_pixels", "spatial_image_aug", "learning_rate", "vlm_lr_coef", "conditioning_lr_coef", "weight_decay", "betas",
                          "max_grad_norm", "iters", "warmup_steps", "new_module_warmup_steps", "min_lr_ratio", "ema_decay",
                          "freeze_vlm", "vlm_lora", "proprio_augmentation", "sparse5_static_tail_weight", "sparse5_block_weights", "l9_checkpoint_eval",
+                         "sparse5_regrasp_entry_share",
                          "validation_interval", "validation_samples_per_episode", "validation_max_batches",
                          "validation_action_chunk_steps", "save_interval", "log_interval", "num_workers",
                          "gradient_checkpointing", "action_expert_gradient_checkpointing", "mixed_precision",
@@ -341,7 +342,8 @@ def main(argv=None):
     resolved = resolve_experiment(cli)
     if cli.check_only:
         settings = resolved["training"]
-        if "proprio_augmentation" in settings or "sparse5_static_tail_weight" in settings:
+        if any(key in settings for key in ("proprio_augmentation", "sparse5_static_tail_weight",
+                                           "sparse5_regrasp_entry_share")):
             from ..data.dataset import InfiniteDataReader
             reader = InfiniteDataReader(
                 settings["train_metas_path"], data_root=settings["data_root"],

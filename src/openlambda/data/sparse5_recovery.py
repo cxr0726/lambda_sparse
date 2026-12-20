@@ -9,6 +9,11 @@ from typing import Any
 import numpy as np
 
 MIN_TEACHER_STEPS = 5
+LOCKED = 10
+EXECUTE = 25
+# The four-point endpoint blend reaches weight one at offset 10+3.
+FIRST_FULL = LOCKED + 3
+COMMIT_END = LOCKED + EXECUTE
 
 
 @dataclass(frozen=True)
@@ -98,12 +103,61 @@ def _events(positions, hands, weights, cfg):
 
 
 @dataclass(frozen=True)
+class RegraspEntry:
+    """Extra observations after physical confirmation, before pure teacher control."""
+
+    starts: range
+    teacher: int
+    opened: int
+    handback: int
+    share: float
+
+    @classmethod
+    def from_segment(cls, item, segment, span, share):
+        a, b = span
+        fork = segment.get("fork_t")
+        opened = segment.get("reopen_t")  # Actual hand, not the command crossing.
+        close = segment.get("first_close_t")
+        again = segment.get("reclose_t")
+        if not (
+            item.get("source_execute") == EXECUTE
+            and segment.get("stage_id") == "apple"
+            and segment.get("supervision_t") == a
+            and all(type(t) is int for t in (close, fork, opened, again))
+            and 0 <= close < fork <= a - FIRST_FULL
+            and a == fork + LOCKED + 8
+            and a < opened < again < b
+            and segment.get("handback_t") == b
+        ):
+            raise ValueError("Expected confirmed 50/25 post-miss repair with 10+8 protected ticks.")
+        return cls(range(fork, a - FIRST_FULL + 1), a, opened, b, share)
+
+    def redistribute(self, weights, hand):
+        """Keep the mass of this teacher span and every other controller unchanged."""
+        a, stop = self.teacher, self.handback - MIN_TEACHER_STEPS + 1
+        right = hand[a : self.opened + 1, 1]
+        crossing = np.flatnonzero(right < 0.5)
+        if (
+            not len(crossing) or crossing[0] == 0
+            or a + crossing[0] - self.starts.start >= EXECUTE
+            or np.any(right[crossing[0] :] >= 0.5)
+            or self.opened >= stop
+        ):
+            raise ValueError("Reopening command is missing or outside the first executable interval.")
+        total = weights[a:stop].sum()
+        ordinary = weights[self.opened : stop]
+        ordinary *= (1 - self.share) * total / ordinary.sum()
+        weights[self.starts.start : self.starts.stop] = total * self.share / len(self.starts)
+
+
+@dataclass(frozen=True)
 class SelectiveTimeline:
     """target_end[i] is the first excluded action, or zero for a forbidden start."""
 
     spans: tuple[tuple[int, int], ...]
     end: int
     target_end: np.ndarray
+    entry: RegraspEntry | None = None
 
     @classmethod
     def from_metadata(
@@ -136,7 +190,28 @@ class SelectiveTimeline:
             raise ValueError(
                 "valid_sample_indices disagree with the Sparse5 supervision spans."
             )
-        return cls(spans, end, targets)
+        # Validate the unmodified export first. Only the training reader may add
+        # observation starts. The physical teacher/handback boundaries never move.
+        entry = None
+        share = meta.get("_regrasp_entry_share", 0.0)
+        if share:
+            for i, segment in enumerate(item.get("segments", ())):
+                if segment.get("rung") != "post_miss":
+                    continue
+                if i != 0:
+                    raise ValueError("A post-miss entry must be the first repair.")
+                entry = RegraspEntry.from_segment(item, segment, spans[i], share)
+                # Exclude old starts during reopening: these would teach opening
+                # at locked indices. Resume ordinary starts once the hand is open.
+                targets[entry.teacher : entry.opened] = 0
+                for t in entry.starts:
+                    targets[t] = min(entry.handback, t + COMMIT_END)
+        return cls(spans, end, targets, entry)
+
+    def first_target(self, index: int) -> int:
+        if self.entry is not None and index in self.entry.starts:
+            return self.entry.teacher
+        return index
 
     def stop(self, index: int) -> int:
         if not 0 <= index < len(self.target_end):
@@ -171,6 +246,8 @@ class SelectiveTimeline:
             _events(
                 cmd[last : self.end, :, :3], hand[last : self.end], weights[last:], cfg
             )
+        if self.entry is not None:
+            self.entry.redistribute(weights, hand)
         starts = np.flatnonzero(self.target_end)
         selected = weights[starts]
         mass = selected.sum()

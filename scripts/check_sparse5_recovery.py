@@ -23,11 +23,13 @@ import numpy as np
 import torch
 from lambda0.data import create_dataloader
 from lambda0.data.bundle import verify_bundle
+from lambda0.training.sparse5 import configure_sparse5_training
 from lambda0.data.domain_handler.sparse5 import (
     ACTION_DIM,
     CHUNK_FRAMES,
     Sparse5EpisodeHandler,
     encode_sparse5_chunk,
+    sparse5_timestep_distribution,
 )
 
 RECOVERY = "l9_recovery"
@@ -39,12 +41,13 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def layout(item, window):
+def layout(item, window, entry_share=0):
     """Derive start eligibility and valid target counts independently of the loader."""
     n, end = item["length"], item["training_length"]
     require(end == n - 10, f"{item['case']}: expected 10 replay-only frames")
     kind = np.full(n, -1, dtype=np.int8)
     valid = np.zeros(n, dtype=np.int64)
+    left = np.zeros(n, dtype=np.int64)
     last = 0
     for a, b in item["repair_spans"]:
         require(last <= a <= b - 5 and b <= end, "Bad repair span")
@@ -59,7 +62,17 @@ def layout(item, window):
     kind[last:end] = 3
     kind[last : min(last + window, end)] = 2
     valid[last:end] = np.minimum(end - np.arange(last, end), CHUNK_FRAMES)
-    return kind, valid
+    if entry_share:
+        for seg in item["segments"]:
+            if seg.get("rung") != "post_miss":
+                continue
+            f, a, b = seg["fork_t"], seg["supervision_t"], seg["handback_t"]
+            require(f + 18 == a and seg["first_close_t"] < f, "Bad empty grasp")
+            kind[a:seg["reopen_t"]] = -1
+            valid[a:seg["reopen_t"]] = 0
+            for t in range(f, f + 6):
+                kind[t], left[t], valid[t] = 1, a - t, min(t + 35, b) - a
+    return kind, valid, left
 
 
 def check_all_starts(reader):
@@ -72,7 +85,7 @@ def check_all_starts(reader):
     placeholder = np.zeros((1, 1, 3), np.uint8)
     tensor = torch.zeros(3, 1, 1)
     for ep, item in enumerate(meta["_episodes"]):
-        kind, valid = layout(item, window)
+        kind, valid, left = layout(item, window, meta.get("_regrasp_entry_share", 0))
         starts, _ = reader.sampler.sparse5_timesteps[RECOVERY, ep]
         np.testing.assert_array_equal(starts, np.flatnonzero(valid))
         _, _, data = handler._load_episode(ep)
@@ -88,15 +101,16 @@ def check_all_starts(reader):
                 timeline=timeline,
             )
             mask = sample["action_valid_mask"].numpy()
-            count = valid[t]
+            count, offset = valid[t], left[t]
+            rows = slice(offset, offset + count)
             require(
-                mask[:count].all() and not mask[count:].any(),
+                mask[rows].all() and mask.sum() == count * ACTION_DIM,
                 "Mask crosses controller boundary",
             )
             action = sample["action"].numpy()
-            require(not action[count:].any(), "Nonzero invalid target")
+            require(not action[~mask].any(), "Nonzero invalid target")
             for name, x in (
-                ("action", action[:count]),
+                ("action", action[rows]),
                 ("proprio", sample["proprio"].numpy()[None]),
             ):
                 require(
@@ -107,14 +121,17 @@ def check_all_starts(reader):
                     scalars=x.size,
                     outside=int(np.count_nonzero(np.abs(x) > 1)),
                 )
-            # Use only data that belongs to this controller, then normalize.
+            # The first observation still defines XY and yaw for a left-masked chunk.
             ref = encode_sparse5_chunk(
-                data["cmd_ref_kp"][t : t + count],
-                data["cmd_hand"][t : t + count],
+                data["cmd_ref_kp"][t : t + offset + count],
+                data["cmd_hand"][t : t + offset + count],
                 data["meas_pelvis"][t],
             ).astype(np.float32)
-            expected = handler.normalizer.normalize_action(ref)
-            np.testing.assert_array_equal(action[:count], expected)
+            expected = handler.normalizer.normalize_action(ref[rows])
+            np.testing.assert_array_equal(action[rows], expected)
+            if offset:
+                crossing = np.flatnonzero(data["cmd_hand"][t + offset : t + 25, 1] < 0.5)
+                require(len(crossing) and 13 <= offset + crossing[0] < 25, "Misaligned open")
         b = valid[kind == 1]
         truncated = b[b < CHUNK_FRAMES]
         records.append(
@@ -124,6 +141,7 @@ def check_all_starts(reader):
                 "training_length": item["training_length"],
                 "starts": len(starts),
                 "B_starts": len(b),
+                "entry_starts": int(np.count_nonzero(left)),
                 "B_min_valid": int(b.min()),
                 "B_cut_chunks": len(truncated),
                 "B_max_cut_valid": int(truncated.max()),
@@ -249,21 +267,43 @@ def audit(loader, plan, args):
     lookup = {}
     mass = np.zeros(len(LABELS))
     row_mass = np.zeros_like(mass)
+    entry_mass = entry_rows = 0.0
     for (dataset, i), (starts, cum) in reader.sampler.sparse5_timesteps.items():
+        starts = np.asarray(starts)
         meta = reader.metas[dataset]
         item = meta["_episodes"][i]
         if dataset == RECOVERY:
-            kind, valid = layout(item, meta["sparse5_sampling"]["handback_window"])
+            kind, valid, left = layout(
+                item, meta["sparse5_sampling"]["handback_window"],
+                meta.get("_regrasp_entry_share", 0),
+            )
         else:
             kind = np.zeros(item["length"], dtype=np.int8)
             valid = np.minimum(CHUNK_FRAMES, item["length"] - np.arange(item["length"]))
-        lookup[dataset, i] = kind, valid
+            left = np.zeros_like(valid)
+        lookup[dataset, i] = kind, valid, left
         probs = (
             np.full(len(starts), 1 / len(starts))
             if cum is None
             else np.diff(cum, prepend=0)
         )
+        entry = left[starts] > 0
+        if entry.any():
+            # Independently rebuild the original sampler. The new observations
+            # must only redistribute mass inside the first teacher segment.
+            ordinary = dict(meta, _regrasp_entry_share=0.0)
+            old_t, old_p = sparse5_timestep_distribution(ordinary, item)
+            handback = item["segments"][0]["handback_t"]
+            span_mass = old_p[old_t < handback].sum()
+            np.testing.assert_array_equal(starts[starts >= handback], old_t[old_t >= handback])
+            np.testing.assert_allclose(probs[starts >= handback], old_p[old_t >= handback])
+            np.testing.assert_allclose(probs[starts < handback].sum(), span_mass)
+            np.testing.assert_allclose(
+                probs[entry], span_mass * meta["_regrasp_entry_share"] / entry.sum()
+            )
         probs = probs * episode_mass[dataset][i]
+        entry_mass += float(probs[entry].sum())
+        entry_rows += float(probs[entry] @ valid[starts[entry]])
         if dataset != RECOVERY and natural_starts:
             np.testing.assert_array_equal(starts, item["valid_sample_indices"])
             np.testing.assert_allclose(
@@ -282,14 +322,17 @@ def audit(loader, plan, args):
     rows = np.zeros_like(counts)
     sources = Counter()
     episodes = Counter()
+    entry_count = 0
 
     def add(name, i, t):
-        kinds, valid = lookup[name, i]
+        nonlocal entry_count
+        kinds, valid, left = lookup[name, i]
         k, n = kinds[t], valid[t]
         require(k >= 0 and n > 0, f"Forbidden start {name}[{i}] at {t}")
         counts[k] += 1
         rows[k] += n
-        return n
+        entry_count += int(left[t] > 0)
+        return n, left[t]
 
     rng = random.Random(args.seed)
     for _ in range(args.draws):
@@ -312,6 +355,9 @@ def audit(loader, plan, args):
     for i, p in enumerate(mass):
         check_fraction(counts[i] / args.draws, p)
     sampled = compact(counts, rows)
+    check_fraction(entry_count / args.draws, entry_mass)
+    sampled["regrasp_entry_draws"] = entry_count
+    entry_count = 0
     sampled["dataset_counts"] = dict(sources)
     counts.fill(0)
     rows.fill(0)
@@ -319,10 +365,10 @@ def audit(loader, plan, args):
     for _ in range(args.batches):
         batch = next(it)
         for i, md in enumerate(batch["sampling_metadata"]):
-            n = add(md["dataset_name"], md["episode_index"], md["sample_index"])
+            n, offset = add(md["dataset_name"], md["episode_index"], md["sample_index"])
             mask = batch["action_valid_mask"][i]
             require(
-                mask[:n, :ACTION_DIM].all() and mask.sum() == n * ACTION_DIM,
+                mask[offset:offset+n, :ACTION_DIM].all() and mask.sum() == n * ACTION_DIM,
                 "Wrong collated mask",
             )
             require(
@@ -344,6 +390,10 @@ def audit(loader, plan, args):
         "recovery_normalization": normalization,
         "seed": args.seed,
         "all_recovery_starts": sum(x["starts"] for x in records),
+        "regrasp_entry_starts": sum(x["entry_starts"] for x in records),
+        "regrasp_entry_probability": entry_mass,
+        "regrasp_entry_valid_row_fraction": entry_rows / row_mass.sum(),
+        "collated_regrasp_entries": entry_count,
         "B_starts": sum(x["B_starts"] for x in records),
         "B_cut_chunks": sum(x["B_cut_chunks"] for x in records),
         "B_min_valid": min(x["B_min_valid"] for x in records),
@@ -363,6 +413,8 @@ def main():
     parser.add_argument("--seed", type=int, default=297)
     parser.add_argument("--draws", type=int, default=100000)
     parser.add_argument("--expected-recovery", type=float, default=0.30)
+    parser.add_argument("--regrasp-entry-share", type=float, default=0.0,
+                        help="Match training.sparse5_regrasp_entry_share in the training JSON.")
     parser.add_argument(
         "--reference-bundle",
         type=Path,
@@ -392,6 +444,9 @@ def main():
         sampling_seed=args.seed,
         data_root=str(data_root),
         spatial_image_aug=False,
+    )
+    configure_sparse5_training(
+        loader.dataset, {"sparse5_regrasp_entry_share": args.regrasp_entry_share}
     )
     result = audit(loader, plan, args)
     result["bundle"] = str(bundle)
