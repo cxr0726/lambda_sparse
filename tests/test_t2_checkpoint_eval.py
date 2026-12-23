@@ -43,6 +43,7 @@ class T2CheckpointTests(unittest.TestCase):
         )
         env.start()
         os.environ.pop("T2_MANIFEST", None)
+        os.environ.pop("T2_RUNTIME_ROOT", None)
         self.addCleanup(env.stop)
 
     def test_standard_server_layout_without_launcher(self):
@@ -53,10 +54,25 @@ class T2CheckpointTests(unittest.TestCase):
         python = pm / ".venv/bin/python"
         python.parent.mkdir(parents=True)
         python.symlink_to(sys.executable)
-        with patch.dict(os.environ, {"T2_OPENLAMBDA_ROOT": str(ol)}, clear=True):
+        stale = str(self.root / "old-l9")
+        with patch.dict(
+            os.environ,
+            clear=True,
+            T2_OPENLAMBDA_ROOT=str(ol),
+            L9_PARTYMIMIC_ROOT=stale,
+            L9_PARTYMIMIC_PYTHON=stale,
+            L9_RUNTIME_ROOT=stale,
+        ):
             paths = l9_eval.evaluation_paths("t2")
             self.assertEqual(paths["partymimic_root"], pm)
             self.assertEqual(paths["partymimic_python"], python)
+            self.assertEqual(paths["runtime_root"], pm)
+
+    def test_explicit_asset_path_resolved_before_cwd_change(self):
+        assets = self.root / "assets"
+        assets.mkdir()
+        with patch.dict(os.environ, T2_RUNTIME_ROOT=os.path.relpath(assets)):
+            self.assertEqual(l9_eval.evaluation_paths("t2")["runtime_root"], assets)
 
     def test_sync_launch_and_resume(self):
         # A real subprocess confirms cwd, argument wiring, environment isolation,
@@ -65,6 +81,7 @@ class T2CheckpointTests(unittest.TestCase):
 import os, sys
 from pathlib import Path
 assert Path.cwd() == Path(os.environ['T2_PARTYMIMIC_ROOT'])
+assert Path.cwd() == Path(os.environ['T2_RUNTIME_ROOT'])
 assert not any(k in os.environ for k in ('WORLD_SIZE', 'RANK', 'ACCELERATE_MIXED_PRECISION'))
 assert os.environ['T2_OPENLAMBDA_PYTHON'] == os.environ['L9_OPENLAMBDA_PYTHON'] == sys.executable
 assert Path(os.environ['T2_MANIFEST']).is_absolute()

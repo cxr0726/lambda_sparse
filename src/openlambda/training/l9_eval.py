@@ -28,8 +28,8 @@ def evaluation_paths(task: str) -> dict[str, Path]:
     )
 
     def location(key, default):
-        # Existing L-9 launchers already export the two project roots.
-        return Path(env.get(f"{prefix}_{key}", env.get(f"L9_{key}", default))).expanduser()
+        # A previous L9 launcher may have exported paths to a different checkout.
+        return Path(env.get(f"{prefix}_{key}") or default).expanduser()
 
     project = location("OPENLAMBDA_ROOT", root).resolve()
     default_pm = project.parent / "PartyMimic"
@@ -47,6 +47,7 @@ def evaluation_paths(task: str) -> dict[str, Path]:
         "worker": project / "scripts/sparse5_eval_worker.py",
     }
     if task == "t2":
+        paths["runtime_root"] = location("RUNTIME_ROOT", pm).resolve()
         paths["manifest"] = Path(
             env.get("T2_MANIFEST", pm / "manifests/huscale_t2_eval.json")
         ).expanduser().resolve()
@@ -64,13 +65,14 @@ def _launch(checkpoint: Path, output: Path, device: str, *, task="l9") -> None:
     paths = evaluation_paths(task)
     project, pm = paths["openlambda_root"], paths["partymimic_root"]
     python, script = paths["partymimic_python"], paths["script"]
-    if env.get("L9_RUNTIME_ROOT"):
+    if task == "l9" and env.get("L9_RUNTIME_ROOT"):
         env["L9_RUNTIME_ROOT"] = str(Path(env["L9_RUNTIME_ROOT"]).expanduser().resolve())
     if task == "t2":
         env.update(
             T2_MANIFEST=str(paths["manifest"]),
             T2_OPENLAMBDA_ROOT=str(project),
             T2_PARTYMIMIC_ROOT=str(pm),
+            T2_RUNTIME_ROOT=str(paths["runtime_root"]),
             T2_OPENLAMBDA_PYTHON=str(paths["openlambda_python"]),
         )
     # Preserve CUDA_VISIBLE_DEVICES but never let either child join the training group.
