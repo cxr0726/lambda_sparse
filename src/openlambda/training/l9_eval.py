@@ -32,7 +32,10 @@ def evaluation_paths(task: str) -> dict[str, Path]:
         return Path(env.get(f"{prefix}_{key}", env.get(f"L9_{key}", default))).expanduser()
 
     project = location("OPENLAMBDA_ROOT", root).resolve()
-    pm = location("PARTYMIMIC_ROOT", project.parent / "PartyMimic").resolve()
+    default_pm = project.parent / "PartyMimic"
+    if task == "t2" and (project.parent / "partymimic_sparse").is_dir():
+        default_pm = project.parent / "partymimic_sparse"
+    pm = location("PARTYMIMIC_ROOT", default_pm).resolve()
     # Never resolve the venv's Python symlink to the base interpreter.
     python = location("PARTYMIMIC_PYTHON", pm / ".venv/bin/python").absolute()
     script = "eval_t2_vla.py" if task == "t2" else "eval_l9_checkpoint.py"

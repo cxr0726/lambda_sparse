@@ -45,6 +45,19 @@ class T2CheckpointTests(unittest.TestCase):
         os.environ.pop("T2_MANIFEST", None)
         self.addCleanup(env.stop)
 
+    def test_standard_server_layout_without_launcher(self):
+        ol = self.root / "lambda_sparse"
+        (ol / "scripts").mkdir(parents=True)
+        (ol / "scripts/sparse5_eval_worker.py").touch()
+        pm = self.pm.rename(self.root / "partymimic_sparse")
+        python = pm / ".venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.symlink_to(sys.executable)
+        with patch.dict(os.environ, {"T2_OPENLAMBDA_ROOT": str(ol)}, clear=True):
+            paths = l9_eval.evaluation_paths("t2")
+            self.assertEqual(paths["partymimic_root"], pm)
+            self.assertEqual(paths["partymimic_python"], python)
+
     def test_sync_launch_and_resume(self):
         # A real subprocess confirms cwd, argument wiring, environment isolation,
         # and the same stable summary path when the checkpoint is resumed.

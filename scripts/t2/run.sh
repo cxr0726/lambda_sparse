@@ -25,7 +25,7 @@ fi
 pm=$(t2_absolute_path "$pm")
 ol_python=$(t2_absolute_path "${T2_OPENLAMBDA_PYTHON:-$root/.venv/bin/python}")
 pm_python=$(t2_absolute_path "${T2_PARTYMIMIC_PYTHON:-$pm/.venv/bin/python}")
-data_root=$(t2_absolute_path "${T2_DATA_ROOT:-$pm/data_vla}")
+data_root=$(t2_absolute_path "${T2_DATA_ROOT:-$root/data/t2_v1}")
 bundle="$data_root/t2_120_bundle"
 export T2_OPENLAMBDA_ROOT="$root" T2_PARTYMIMIC_ROOT="$pm"
 export T2_OPENLAMBDA_PYTHON="$ol_python" T2_PARTYMIMIC_PYTHON="$pm_python"
