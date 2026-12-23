@@ -14,6 +14,9 @@ from .sparse5 import (
 )
 
 
+CHECKPOINT_EVAL_FLAGS = ("l9_checkpoint_eval", "t2_checkpoint_eval")
+
+
 def batch_layout(global_batch, micro_batch, world_size):
     for name, value in (("global batch", global_batch), ("micro batch", micro_batch), ("world size", world_size)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -155,10 +158,12 @@ def validate_settings(settings):
         raise ValueError("min_lr_ratio must be <= 1.")
     for key in ("gradient_checkpointing", "action_expert_gradient_checkpointing", "require_fast_linear_attention",
                 "fused_optimizer", "ddp_find_unused_parameters", "allow_world_size_change", "deterministic",
-                "freeze_vlm", "spatial_image_aug", "l9_checkpoint_eval", "cudnn_benchmark", "sparse5_block_weights",
+                "freeze_vlm", "spatial_image_aug", *CHECKPOINT_EVAL_FLAGS, "cudnn_benchmark", "sparse5_block_weights",
                 "fp32_trainable_params"):
         if key in settings and not isinstance(settings[key], bool):
             raise ValueError(f"training.{key} must be a JSON boolean.")
+    if all(settings.get(key) for key in CHECKPOINT_EVAL_FLAGS):
+        raise ValueError("Select only one of l9_checkpoint_eval and t2_checkpoint_eval.")
     betas = settings["betas"]
     if not isinstance(betas, list) or len(betas) != 2 or any(isinstance(v, bool) or not isinstance(v, (float,int)) or not 0 <= v < 1 for v in betas):
         raise ValueError("training.betas must contain two numbers in [0,1).")
@@ -188,6 +193,8 @@ def resolve_experiment(cli):
         return resolve_path(value, Path.cwd() if getattr(cli, name, None) is not None else base)
     stage = option("stage")
     if stage == "pretrain":
+        if any(getattr(cli, key, False) for key in CHECKPOINT_EVAL_FLAGS):
+            raise ValueError("PartyMimic checkpoint evaluation needs Sparse5 posttraining.")
         return resolve_pretrain(cli, config, cfg_path)
     if stage not in ("midtrain", "posttrain"):
         raise ValueError("Specify stage: pretrain, midtrain, or posttrain.")
@@ -197,7 +204,7 @@ def resolve_experiment(cli):
     # Algorithmic contracts remain fixed; optimizer/system knobs are explicit.
     allowed_overrides = {"image_max_pixels", "spatial_image_aug", "learning_rate", "vlm_lr_coef", "conditioning_lr_coef", "weight_decay", "betas",
                          "max_grad_norm", "iters", "warmup_steps", "new_module_warmup_steps", "min_lr_ratio", "ema_decay",
-                         "freeze_vlm", "vlm_lora", "proprio_augmentation", "sparse5_static_tail_weight", "sparse5_block_weights", "l9_checkpoint_eval",
+                         "freeze_vlm", "vlm_lora", "proprio_augmentation", "sparse5_static_tail_weight", "sparse5_block_weights", *CHECKPOINT_EVAL_FLAGS,
                          "sparse5_regrasp_entry_share",
                          "validation_interval", "validation_samples_per_episode", "validation_max_batches",
                          "validation_action_chunk_steps", "save_interval", "log_interval", "num_workers",
@@ -242,12 +249,15 @@ def resolve_experiment(cli):
     rtc = option("rtc", True)
     if not isinstance(rtc, bool):
         raise ValueError("rtc must be a JSON boolean.")
-    if getattr(cli, "l9_checkpoint_eval", None) is not None:
-        settings["l9_checkpoint_eval"] = cli.l9_checkpoint_eval
-    if settings.get("l9_checkpoint_eval") and (stage != "posttrain" or rtc or settings.get("trainable_action_space_ids") != [6]):
-        raise ValueError("L-9 checkpoint evaluation needs non-RTC Sparse5 posttraining (id 6).")
+    for key in CHECKPOINT_EVAL_FLAGS:
+        if getattr(cli, key, None) is not None:
+            settings[key] = getattr(cli, key)
     settings["rtc_max_delay"] = 8 if rtc else 0
     validate_settings(settings)
+    if any(settings.get(key) for key in CHECKPOINT_EVAL_FLAGS) and (
+        stage != "posttrain" or rtc or settings.get("trainable_action_space_ids") != [6]
+    ):
+        raise ValueError("PartyMimic checkpoint evaluation needs non-RTC Sparse5 posttraining (id 6).")
     data, data_root, output = path_option("data"), path_option("data_root"), path_option("output")
     package_root = Path(__file__).resolve().parents[1]
     if output.is_relative_to(package_root):
@@ -334,6 +344,8 @@ def main(argv=None):
         parser.add_argument("--" + name, type=int)
     parser.add_argument("--l9-checkpoint-eval", action=argparse.BooleanOptionalAction, default=None,
                         help="Run the selected PartyMimic L-9 panel synchronously after each save.")
+    parser.add_argument("--t2-checkpoint-eval", action=argparse.BooleanOptionalAction, default=None,
+                        help="Run the PartyMimic T2 bottle-transfer panel after each save and on resume.")
     parser.add_argument("--rtc", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--prediction-type", choices=("x0", "velocity"))
     parser.add_argument("--initialization", choices=("vlm", "midtrain", "posttrain", "auto"))
@@ -342,6 +354,11 @@ def main(argv=None):
     resolved = resolve_experiment(cli)
     if cli.check_only:
         settings = resolved["training"]
+        if settings.get("t2_checkpoint_eval"):
+            from .l9_eval import evaluation_paths
+            resolved["t2_checkpoint_eval_paths"] = {
+                key: str(path) for key, path in evaluation_paths("t2").items()
+            }
         if any(key in settings for key in ("proprio_augmentation", "sparse5_static_tail_weight",
                                            "sparse5_regrasp_entry_share")):
             from ..data.dataset import InfiniteDataReader

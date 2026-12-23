@@ -1234,9 +1234,13 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
         static_graph=args.ddp_static_graph,
     )
     report_to = tuple(dict.fromkeys(args.report_to))
-    l9_checkpoint_eval = getattr(args, "l9_checkpoint_eval", False)
+    checkpoint_task = None
+    if getattr(args, "l9_checkpoint_eval", False):
+        checkpoint_task = "l9"
+    elif getattr(args, "t2_checkpoint_eval", False):
+        checkpoint_task = "t2"
     handlers = [ddp_kwargs]
-    if l9_checkpoint_eval:
+    if checkpoint_task:
         handlers.append(InitProcessGroupKwargs(timeout=timedelta(seconds=EVAL_TIMEOUT + 600)))
     accelerator = Accelerator(
         log_with=report_to,
@@ -1359,9 +1363,9 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
             resume_checkpoint,
             global_step,
         )
-        if l9_checkpoint_eval:
+        if checkpoint_task:
             # Incomplete evaluations resume at the first missing episode.
-            evaluate_saved_checkpoint(accelerator, resume_checkpoint, output_dir, logger)
+            evaluate_saved_checkpoint(accelerator, resume_checkpoint, output_dir, logger, task=checkpoint_task)
         if (
             validation_dataloaders
             and global_step < args.iters
@@ -1788,9 +1792,9 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
                 args,
                 logger,
             )
-            if l9_checkpoint_eval:
+            if checkpoint_task:
                 start_eval = time.time()
-                evaluate_saved_checkpoint(accelerator, checkpoint, output_dir, logger)
+                evaluate_saved_checkpoint(accelerator, checkpoint, output_dir, logger, task=checkpoint_task)
                 last_log_time += time.time() - start_eval
         should_validate = bool(validation_dataloaders) and (
             global_step == args.iters

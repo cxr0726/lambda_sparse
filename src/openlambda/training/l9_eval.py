@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -14,24 +15,61 @@ import torch
 EVAL_TIMEOUT = 2 * 60 * 60
 
 
-def _launch(checkpoint: Path, output: Path, device: str) -> None:
-    env = os.environ.copy()
+def evaluation_paths(task: str) -> dict[str, Path]:
+    """Resolve and check both projects before the simulator changes directories."""
+    if task not in ("l9", "t2"):
+        raise ValueError(f"Unknown checkpoint evaluation task {task!r}")
+    env = os.environ
+    prefix = task.upper()
     root = (
         Path.cwd()
         if Path("scripts/sparse5_eval_worker.py").is_file()
         else Path(__file__).resolve().parents[3]
     )
-    project = Path(env.get("L9_OPENLAMBDA_ROOT", root)).resolve()
-    pm = Path(env.get("L9_PARTYMIMIC_ROOT", project.parent / "PartyMimic")).resolve()
-    # Popen changes cwd to PartyMimic. Keep relative overrides anchored to the
-    # training directory, without dereferencing the venv's Python symlink.
-    python = Path(env.get("L9_PARTYMIMIC_PYTHON", pm / ".venv/bin/python")).absolute()
+
+    def location(key, default):
+        # Existing L-9 launchers already export the two project roots.
+        return Path(env.get(f"{prefix}_{key}", env.get(f"L9_{key}", default))).expanduser()
+
+    project = location("OPENLAMBDA_ROOT", root).resolve()
+    pm = location("PARTYMIMIC_ROOT", project.parent / "PartyMimic").resolve()
+    # Never resolve the venv's Python symlink to the base interpreter.
+    python = location("PARTYMIMIC_PYTHON", pm / ".venv/bin/python").absolute()
+    script = "eval_t2_vla.py" if task == "t2" else "eval_l9_checkpoint.py"
+    paths = {
+        "openlambda_root": project,
+        "partymimic_root": pm,
+        "partymimic_python": python,
+        "script": pm / "tools/eval" / script,
+        "worker": project / "scripts/sparse5_eval_worker.py",
+    }
+    if task == "t2":
+        paths["manifest"] = Path(
+            env.get("T2_MANIFEST", pm / "manifests/huscale_t2_eval.json")
+        ).expanduser().resolve()
+        paths["openlambda_python"] = Path(
+            env.get("T2_OPENLAMBDA_PYTHON", sys.executable)
+        ).expanduser().absolute()
+    for key, path in paths.items():
+        if not key.endswith("_root") and not path.is_file():
+            raise FileNotFoundError(f"Missing {prefix} eval dependency: {path}")
+    return paths
+
+
+def _launch(checkpoint: Path, output: Path, device: str, *, task="l9") -> None:
+    env = os.environ.copy()
+    paths = evaluation_paths(task)
+    project, pm = paths["openlambda_root"], paths["partymimic_root"]
+    python, script = paths["partymimic_python"], paths["script"]
     if env.get("L9_RUNTIME_ROOT"):
         env["L9_RUNTIME_ROOT"] = str(Path(env["L9_RUNTIME_ROOT"]).expanduser().resolve())
-    script = pm / "tools/eval/eval_l9_checkpoint.py"
-    for path in (python, script, project / "scripts/sparse5_eval_worker.py"):
-        if not path.is_file():
-            raise FileNotFoundError(f"Missing L-9 eval dependency: {path}")
+    if task == "t2":
+        env.update(
+            T2_MANIFEST=str(paths["manifest"]),
+            T2_OPENLAMBDA_ROOT=str(project),
+            T2_PARTYMIMIC_ROOT=str(pm),
+            T2_OPENLAMBDA_PYTHON=str(paths["openlambda_python"]),
+        )
     # Preserve CUDA_VISIBLE_DEVICES but never let either child join the training group.
     for key in list(env):
         if key in {
@@ -47,7 +85,7 @@ def _launch(checkpoint: Path, output: Path, device: str) -> None:
         } or key.startswith(("TORCHELASTIC_", "ACCELERATE_")):
             del env[key]
     env.update(
-        L9_OPENLAMBDA_PYTHON=sys.executable,
+        L9_OPENLAMBDA_PYTHON=str(paths.get("openlambda_python", sys.executable)),
         PYTHONPATH=str(pm / "src"),
         OMP_NUM_THREADS="1",
         OPENBLAS_NUM_THREADS="1",
@@ -67,7 +105,7 @@ def _launch(checkpoint: Path, output: Path, device: str) -> None:
         "--openlambda-root",
         str(project),
         "--device",
-        env.get("L9_EVAL_DEVICE", device),
+        env.get(f"{task.upper()}_EVAL_DEVICE", device),
     ]
     with (
         (output / checkpoint.name / "runner.log").open("a", encoding="utf-8") as log,
@@ -88,8 +126,11 @@ def _launch(checkpoint: Path, output: Path, device: str) -> None:
             raise subprocess.CalledProcessError(status, cmd)
 
 
-def evaluate_saved_checkpoint(accelerator, checkpoint: Path, output_dir: Path, logger) -> None:
+def evaluate_saved_checkpoint(
+    accelerator, checkpoint: Path, output_dir: Path, logger, *, task="l9"
+) -> None:
     """Block all training ranks. Infrastructure errors leave a retryable checkpoint."""
+    label = "L-9" if task == "l9" else task.upper()
     accelerator.wait_for_everyone()
     try:
         if not accelerator.is_main_process:
@@ -99,16 +140,17 @@ def evaluate_saved_checkpoint(accelerator, checkpoint: Path, output_dir: Path, l
         directory = output / checkpoint.name
         directory.mkdir(parents=True, exist_ok=True)
         logger.info(
-            "Pausing training for L-9 train rollouts at %s. Follow %s", checkpoint, output / "eval.log"
+            "Pausing training for %s rollouts at %s. Follow %s", label, checkpoint, output / "eval.log"
         )
         if accelerator.device.type == "cuda":
             torch.cuda.empty_cache()
-        _launch(checkpoint, output, str(accelerator.device))
-        summary = (directory / "summary.json").read_text(encoding="utf-8")
-        logger.info("L-9 %s complete: %s", checkpoint.name, summary)
+        _launch(checkpoint, output, str(accelerator.device), task=task)
+        summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+        logger.info("%s %s complete: %s", label, checkpoint.name, summary)
     except Exception as exc:
         logger.exception(
-            "L-9 evaluation failed for %s. Check vla_eval/%s/runner.log. Continuing training.",
+            "%s evaluation failed for %s. Check vla_eval/%s/runner.log. Continuing training.",
+            label,
             checkpoint,
             checkpoint.name,
         )
@@ -116,6 +158,6 @@ def evaluate_saved_checkpoint(accelerator, checkpoint: Path, output_dir: Path, l
             with (output_dir / "vla_eval/eval.log").open("a", encoding="utf-8") as log:
                 print(f"INCOMPLETE {checkpoint.name} | {exc} | continuing training", file=log)
         except OSError:
-            logger.exception("Could not append L-9 failure to eval.log")
+            logger.exception("Could not append %s failure to eval.log", label)
     finally:
         accelerator.wait_for_everyone()
