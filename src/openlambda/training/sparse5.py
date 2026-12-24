@@ -1,4 +1,4 @@
-"""Training-only frame selection and continuous state augmentation for L-9."""
+"""Sparse5 normalization checks, frame selection and continuous state augmentation."""
 
 from __future__ import annotations
 
@@ -11,6 +11,23 @@ from ..models.action_specs import (
     action_space_specs_from_config,
 )
 from ..runtime.paths import resolve_path
+
+
+def validate_t2_resume(manifest, checkpoint):
+    """T2 v1 runs can have identical sampler lists and different action/state units."""
+    if not manifest:
+        return
+    relative = "stats/huscale_t2_sparse5.json"
+    active = resolve_path(manifest).parent / relative
+    saved = checkpoint / "data_bundle" / relative
+    if not (active.is_file() or saved.is_file()):
+        return
+    if (
+        not active.is_file()
+        or not saved.is_file()
+        or json.loads(active.read_text()) != json.loads(saved.read_text())
+    ):
+        raise ValueError("T2 resume normalization changed. Use a separate output for a new fit.")
 
 
 def validate_sparse5_warm_start(model_path, model_config, bundle, settings):

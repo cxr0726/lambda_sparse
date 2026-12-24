@@ -26,7 +26,7 @@ from packaging.version import Version
 from lambda0.data import create_dataloader
 from lambda0.training.l9_eval import EVAL_TIMEOUT, evaluate_saved_checkpoint
 from lambda0.training.lora import check_adapter_gradients, install_vlm_lora, merged_state_dict
-from lambda0.training.sparse5 import configure_sparse5_training
+from lambda0.training.sparse5 import configure_sparse5_training, validate_t2_resume
 from lambda0.models import ACTION_CHUNK_SIZE, Lambda0, Lambda0Processor
 from lambda0.models.state_conditioning import (
     DEFAULT_STATE_DISCRETE_BINS,
@@ -945,6 +945,7 @@ def load_training_checkpoint(
     checkpoint: Path,
     args,
 ) -> int:
+    validate_t2_resume(getattr(args, "release_data_manifest", None), checkpoint)
     with (checkpoint / "state.json").open(encoding="utf-8") as file:
         state = json.load(file)
     expected = {
