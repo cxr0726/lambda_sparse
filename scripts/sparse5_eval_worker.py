@@ -3,8 +3,8 @@
 
 Communicates with a MuJoCo simulator process over binary length-prefixed stdin/stdout pipes
 so `openlambda/.venv` (PyTorch + Qwen3.5 + FLA) and `PartyMimic/.venv` (MuJoCo + ONNX) stay
-completely isolated without a TCP server. Set L9_ACTION_BACKEND=cudagraph for the
-single-request 10-step CUDA fast path.
+completely isolated without a TCP server. Set L9_ACTION_BACKEND to cudagraph for the
+10-step action graph, or combined to include Qwen prefill and per-query K/V.
 
 Wire protocol (both directions):
   [4-byte big-endian uint32 header_len][UTF-8 JSON header][optional raw payload bytes]
@@ -29,6 +29,7 @@ import torch
 
 from lambda0.data.normalization import DatasetNormalizer
 from lambda0.inference.sparse5_graph import Sparse5ActionGraph
+from lambda0.inference.sparse5_template import Sparse5TemplateCache
 from lambda0.models.action_specs import (
     ACTION_SPACE_SPECS,
     MAX_PROPRIO_DIM,
@@ -37,6 +38,9 @@ from lambda0.models.action_specs import (
 from lambda0.models.modeling_lambda0 import Lambda0
 from lambda0.models.processing_lambda0 import Lambda0Processor
 from lambda0.training.engine import resolve_dtype
+
+
+BACKENDS = ("eager", "cudagraph", "combined")
 
 
 def _read_exact(stream, n: int) -> bytes:
@@ -115,6 +119,7 @@ class _Lambda0Sparse5Policy:
     """Synchronous non-RTC Lambda0 id=6 (46D dual-path proprio -> 50x53D) inference wrapper."""
 
     action_graph: Sparse5ActionGraph | None = None
+    templates: Sparse5TemplateCache | None = None
     last_backend = "eager"
 
     def __init__(
@@ -213,17 +218,28 @@ class _Lambda0Sparse5Policy:
         proprio_mask = torch.zeros_like(proprio_pad, dtype=torch.bool)
         proprio_mask[:, :46] = True
 
-        # Exact CHW [0, 1] float32 image layout matching InfiniteDataReader -> Lambda0Processor
-        img_chw = torch.from_numpy(rgb.copy(order="C")).permute(0, 3, 1, 2).float() / 255.0
-        mm = self.processor.prepare_batch(
-            img_chw.unsqueeze(1),
-            self.image_mask.expand(n, 1),
-            [instruction] * n,
-            proprio=proprio_pad,
-            proprio_valid_mask=proprio_mask,
-            state_conditioning_mode=self.state_mode,
-            state_discrete_bins=self.state_bins,
-        )
+        # Validate the image layout on the host. The graph may be shared
+        # across instructions, but not across grids or image positions.
+        graph = self.action_graph
+        mm = None
+        if graph is not None and graph.vlm is not None:
+            if self.templates is not None and ode_steps == 10:
+                mm = self.templates.prepare(rgb, proprio_pad, proprio_mask, instruction)
+            if mm is None or not graph.vlm.accepts(mm):
+                graph = None
+                mm = None
+        if mm is None:
+            # Exact CHW [0, 1] float32 image layout matching InfiniteDataReader -> Lambda0Processor
+            img_chw = torch.from_numpy(rgb.copy(order="C")).permute(0, 3, 1, 2).float() / 255.0
+            mm = self.processor.prepare_batch(
+                img_chw.unsqueeze(1),
+                self.image_mask.expand(n, 1),
+                [instruction] * n,
+                proprio=proprio_pad,
+                proprio_valid_mask=proprio_mask,
+                state_conditioning_mode=self.state_mode,
+                state_discrete_bins=self.state_bins,
+            )
         gen_inputs = {
             k: v.to(device=self.device, non_blocking=True)
             for k, v in mm.items()
@@ -242,9 +258,9 @@ class _Lambda0Sparse5Policy:
         )
         # Strictly synchronous non-RTC inference (action_prefix=None)
         with autocast_ctx:
-            if self.action_graph is not None and self.action_graph.accepts(gen_inputs, ode_steps):
-                pred = self.action_graph.predict(gen_inputs, generators[0], ode_steps)
-                self.last_backend = "cudagraph"
+            if graph is not None and graph.accepts(gen_inputs, ode_steps):
+                pred = graph.predict(gen_inputs, generators[0], ode_steps)
+                self.last_backend = "combined" if graph.vlm is not None else "cudagraph"
             else:
                 pred = self.model.generate_actions(
                     **gen_inputs,
@@ -263,7 +279,7 @@ class _Lambda0Sparse5Policy:
 def _warmup(policy, backend: str, steps: int) -> str | None:
     """Finish lazy kernel initialization and graph capture before sending ready."""
     if policy.device.type != "cuda":
-        return "requires CUDA" if backend == "cudagraph" else None
+        return "requires CUDA" if backend != "eager" else None
     rgb = np.zeros((360, 640, 3), dtype=np.uint8)
     state = np.zeros(46, dtype=np.float32)
     state[45] = -1.0
@@ -272,20 +288,31 @@ def _warmup(policy, backend: str, steps: int) -> str | None:
         policy.predict(rgb, state, task, ode_steps=2, seed=0)
         return None if backend == "eager" else "requires 10 ODE steps"
 
+    # Calibrate the template with textured RGB. Uniform colors can hide a
+    # different resize path. Do not consume the model or caller's RNG state.
+    if backend == "combined":
+        rgb = np.random.default_rng(17).integers(0, 256, size=rgb.shape, dtype=np.uint8)
+
     # Compare the capture and a replay with a different seed and observation.
     # Never silently use a numerically different backend for evaluation.
     def samples():
         for i in range(2):
-            yield policy.predict(rgb + i, state + i * 0.01, task, ode_steps=steps, seed=i)[0]
+            image = 255 - rgb if i and backend == "combined" else rgb + i
+            yield policy.predict(image, state + i * 0.01, task, ode_steps=steps, seed=i)[0]
 
     reference = list(samples())
     try:
         with torch.cuda.device(policy.device):
-            policy.action_graph = Sparse5ActionGraph(policy.model)
+            if backend == "combined":
+                if policy.state_mode != "discrete_vlm" or policy.state_bins != 256:
+                    raise ValueError("Combined inference requires 256-bin discrete states.")
+                policy.templates = Sparse5TemplateCache(policy.processor)
+            policy.action_graph = Sparse5ActionGraph(policy.model, combined=backend == "combined")
             for expected, actual in zip(reference, samples(), strict=True):
-                if policy.last_backend != "cudagraph" or not np.array_equal(expected, actual):
+                if policy.last_backend != backend or not np.array_equal(expected, actual):
                     raise ValueError("warmup mismatch against eager inference")
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, ImportError, AttributeError, TypeError) as exc:
+        policy.templates = None
         policy.action_graph = None
         return str(exc)
     return None
@@ -324,13 +351,13 @@ def main() -> None:
     parser.add_argument("--require-fast-linear-attention", action="store_true")
     parser.add_argument("--mock-policy", action="store_true")
     parser.add_argument(
-        "--action-backend", choices=("eager", "cudagraph"),
+        "--action-backend", choices=BACKENDS,
         default=os.environ.get("L9_ACTION_BACKEND", "eager"),
-        help="Opt in to a static CUDA graph for single-observation Sparse5 inference.",
+        help="Capture actions only (cudagraph) or add template caching, VLM and K/V (combined).",
     )
     args = parser.parse_args()
-    if args.action_backend not in ("eager", "cudagraph"):
-        parser.error("L9_ACTION_BACKEND must be eager or cudagraph")
+    if args.action_backend not in BACKENDS:
+        parser.error(f"L9_ACTION_BACKEND must be one of {BACKENDS}")
 
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
@@ -386,7 +413,7 @@ def main() -> None:
         ready = {
             "status": "ready",
             "mock": False,
-            "action_backend": "cudagraph" if policy.action_graph is not None else "eager",
+            "action_backend": args.action_backend if policy.action_graph is not None else "eager",
             "action_backend_fallback": fallback,
             "model": str(args.model.resolve()),
             "stats": str(args.stats.resolve()),

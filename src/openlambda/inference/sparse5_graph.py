@@ -1,19 +1,47 @@
 """Fixed-shape action sampling for the single-request Sparse5 evaluation worker.
 
-Only the 10-step velocity ODE is captured. The VLM, input validation, random
-generator and denormalization remain outside the graph. Weights and the
-capture stream belong to a single, serial, inference-only worker.
+The original graph captures the 10-step velocity ODE. The combined graph
+also captures Qwen prefill and reuses per-layer K/V within that observation.
+Random draws stay outside both graphs. A worker owns one immutable model
+and processes requests serially.
 """
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 
 from ..models.action_specs import ROBOT_PARTYMIMIC_SPARSE5 as SPEC
 from ..models.heterogeneous_action_space import timestep_embedding
 
 
-def _sample(model, states, mask, proprio, noise, times):
-    """Dense id=6 path. Keep the full token axis in each block for BF16 parity."""
+def _qkv(block, tokens):
+    attention = block.attention
+    qkv = attention.qkv(block.attention_norm(tokens))
+    return qkv.view(
+        1, -1, 3, attention.num_heads, attention.head_dim
+    ).permute(2, 0, 3, 1, 4).unbind(0)
+
+
+def _tail_block(block, tail, context_kv, allowed):
+    """Only prompt/action queries survive. Keep every key and original mask column."""
+    context_k, context_v = context_kv
+    count = context_k.shape[2]
+    q, k, v = _qkv(block, tail)
+    mixed = F.scaled_dot_product_attention(
+        q, torch.cat((context_k, k), dim=2), torch.cat((context_v, v), dim=2),
+        attn_mask=allowed[:, None, count:, :],
+    )
+    tail = tail + block.attention.output(mixed.transpose(1, 2).reshape_as(tail))
+    # Linear is token-wise, but changing the row count can change the BF16
+    # reduction kernel. Pad both GEMMs; discarded rows need no activation.
+    up, activation, down, _dropout = block.mlp
+    pad = (0, 0, count, 0)
+    hidden = up(F.pad(block.mlp_norm(tail), pad))[:, count:]
+    return tail + down(F.pad(activation(hidden), pad))[:, count:]
+
+
+def _sample(model, states, mask, proprio, noise, times, *, cache_kv=False):
+    """Dense id=6 velocity sampler, with optional per-observation K/V reuse."""
     expert = model.action_expert
     space = model.action_space
     horizon = model.num_actions
@@ -34,7 +62,8 @@ def _sample(model, states, mask, proprio, noise, times):
     contexts = []
     for i, norm in enumerate(expert.context_norms):
         projected = expert.context_projection(norm(states[i]))
-        contexts.append((projected * expert.context_scales[i]).float() + types[0])
+        context = (projected * expert.context_scales[i]).float() + types[0]
+        contexts.append(_qkv(expert.blocks[i], context)[1:] if cache_kv else context)
 
     action = noise
     steps = times.shape[0]
@@ -44,8 +73,11 @@ def _sample(model, states, mask, proprio, noise, times):
         tokens = tokens + expert.action_position.float() + bias + types[3]
         tail = torch.cat((prompt, tokens), dim=1)
         for context, block in zip(contexts, expert.blocks, strict=True):
-            out = block(torch.cat((context, tail), dim=1), allowed)
-            tail = out[:, context.shape[1]:]
+            if cache_kv:
+                tail = _tail_block(block, tail, context, allowed)
+            else:
+                out = block(torch.cat((context, tail), dim=1), allowed)
+                tail = out[:, context.shape[1]:]
         hidden = expert.output_norm(tail[:, prompt_len:])
         velocity = space.action_decoders[key](hidden).float()
         action = action - velocity / steps
@@ -55,7 +87,7 @@ def _sample(model, states, mask, proprio, noise, times):
 class Sparse5ActionGraph:
     """One capture signature. Incompatible requests take the original path."""
 
-    def __init__(self, model):
+    def __init__(self, model, *, combined=False):
         expert = model.action_expert
         if (
             model.training
@@ -68,6 +100,11 @@ class Sparse5ActionGraph:
         ):
             raise ValueError("Expected an eval-mode Sparse5 velocity model with prompts.")
         self.model = model
+        self.vlm = None
+        if combined:
+            from .sparse5_vlm import Sparse5VLM
+
+            self.vlm = Sparse5VLM(model)
         self.graph = None
         self.signature = None
 
@@ -82,8 +119,15 @@ class Sparse5ActionGraph:
     def _signature(inputs):
         return {k: (v.shape, v.dtype, v.device) for k, v in inputs.items()}
 
-    def _capture(self, states, mask, proprio, noise, steps):
-        device = mask.device
+    def _run(self):
+        if self.vlm is None:
+            return _sample(self.model, *self.buffers, self.times)
+        ids, mask, pixels, proprio, noise = self.buffers
+        states = self.vlm(ids, mask, pixels)
+        return _sample(self.model, states, mask, proprio, noise, self.times, cache_kv=True)
+
+    def _capture(self, args, steps):
+        device = args[0].device
         times = torch.stack([
             timestep_embedding(
                 torch.full((self.model.num_actions,), i / steps, device=device),
@@ -91,42 +135,47 @@ class Sparse5ActionGraph:
             ).unsqueeze(0)
             for i in range(steps, 0, -1)
         ])
-        self.buffers = tuple(v.clone() for v in (states, mask, proprio, noise))
+        self.times = times
+        self.buffers = tuple(v.clone() for v in args)
         stream = torch.cuda.Stream(device=device)
         stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(stream):
             for _ in range(3):
-                _sample(self.model, *self.buffers, times)
+                self._run()
         torch.cuda.current_stream(device).wait_stream(stream)
-        self.times = times
         graph = torch.cuda.CUDAGraph()
         # FP32 checkpoints can leave transient BF16 weight casts from warmup
         # in the autocast cache. Do not capture pointers to those allocations.
         torch.clear_autocast_cache()
         with torch.cuda.graph(graph, stream=stream):
-            self.result = _sample(self.model, *self.buffers, self.times)
+            self.result = self._run()
         self.graph = graph
 
     @torch.no_grad()
     def predict(self, inputs, generator, steps):
-        encoded = self.model.forward_vlm(**{
-            k: inputs[k] for k in (
-                "input_ids", "attention_mask", "pixel_values",
-                "image_grid_thw", "mm_token_type_ids",
-            )
-        })
-        mask = encoded["vlm_attention_mask"]
-        states = torch.stack(encoded["vlm_hidden_states"])
+        if self.vlm is None:
+            encoded = self.model.forward_vlm(**{
+                k: inputs[k] for k in (
+                    "input_ids", "attention_mask", "pixel_values",
+                    "image_grid_thw", "mm_token_type_ids",
+                )
+            })
+            args = (torch.stack(encoded["vlm_hidden_states"]), encoded["vlm_attention_mask"])
+        else:
+            if self.graph is None:
+                self.vlm.prepare(inputs)
+            args = (inputs["input_ids"], inputs["attention_mask"], inputs["pixel_values"])
         proprio = inputs["proprio"][:, :SPEC.proprio_dim]
         # Match the padded random draw in generate_actions before trimming.
         noise = torch.randn(
             (1, self.model.num_actions, self.model.max_action_dim),
-            device=mask.device, dtype=proprio.dtype, generator=generator,
+            device=proprio.device, dtype=proprio.dtype, generator=generator,
         )[..., :SPEC.action_dim]
+        args += (proprio, noise)
         if self.graph is None:
-            self._capture(states, mask, proprio, noise, steps)
+            self._capture(args, steps)
             self.signature = self._signature(inputs)
-        for dst, src in zip(self.buffers, (states, mask, proprio, noise), strict=True):
+        for dst, src in zip(self.buffers, args, strict=True):
             dst.copy_(src)
         self.graph.replay()
         return self.result.clone()

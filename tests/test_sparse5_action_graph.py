@@ -74,6 +74,11 @@ class Sparse5GraphTests(unittest.TestCase):
                 args["proprio"][:, :46], noise[..., :53], times,
             )
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            cached = _sample(
+                model, hidden["vlm_hidden_states"], args["attention_mask"],
+                args["proprio"][:, :46], noise[..., :53], times, cache_kv=True,
+            )
+            torch.testing.assert_close(cached, expected, rtol=1e-5, atol=1e-6)
 
     def test_dispatch(self):
         model = TinyPolicy()
