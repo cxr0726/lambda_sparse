@@ -40,7 +40,7 @@ def _tail_block(block, tail, context_kv, allowed):
     return tail + down(F.pad(activation(hidden), pad))[:, count:]
 
 
-def _sample(model, states, mask, proprio, noise, times, *, cache_kv=False):
+def _sample(model, states, mask, proprio, noise, times, *, cache_kv=False, rtc=None):
     """Dense id=6 velocity sampler, with optional per-observation K/V reuse."""
     expert = model.action_expert
     space = model.action_space
@@ -66,6 +66,13 @@ def _sample(model, states, mask, proprio, noise, times, *, cache_kv=False):
         contexts.append(_qkv(expert.blocks[i], context)[1:] if cache_kv else context)
 
     action = noise
+    if rtc is not None:
+        # Prefix length remains a device input to the graph, even for a cold
+        # start. Embedding t=0 is not equivalent to a vector of zeros.
+        prefix, lengths, time_zero = rtc
+        frozen = torch.arange(horizon, device=noise.device)[None, :, None] < lengths[:, None, None]
+        action = torch.where(frozen, prefix, noise)
+        times = torch.where(frozen[None], time_zero[None], times)
     steps = times.shape[0]
     for step in range(steps):
         inputs = torch.cat((action, features, times[step]), dim=-1)
@@ -81,6 +88,8 @@ def _sample(model, states, mask, proprio, noise, times, *, cache_kv=False):
         hidden = expert.output_norm(tail[:, prompt_len:])
         velocity = space.action_decoders[key](hidden).float()
         action = action - velocity / steps
+        if rtc is not None:
+            action = torch.where(frozen, prefix, action)
     return action
 
 
@@ -111,8 +120,18 @@ class Sparse5ActionGraph:
     def accepts(self, inputs, steps):
         if steps != 10 or inputs["input_ids"].shape[0] != 1:
             return False
-        if any(k.startswith("aux_") or k in ("action_prefix", "prefix_lengths") for k in inputs):
+        if any(k.startswith("aux_") for k in inputs):
             return False
+        if "action_prefix" in inputs or "prefix_lengths" in inputs:
+            prefix, lengths = inputs.get("action_prefix"), inputs.get("prefix_lengths")
+            if (
+                prefix is None or lengths is None
+                or prefix.shape != (1, self.model.num_actions, SPEC.action_dim)
+                or lengths.shape != (1,) or lengths.dtype != torch.long
+                or prefix.dtype != inputs["proprio"].dtype
+                or prefix.device != lengths.device or prefix.device != inputs["proprio"].device
+            ):
+                return False
         return self.signature is None or self.signature == self._signature(inputs)
 
     @staticmethod
@@ -121,10 +140,10 @@ class Sparse5ActionGraph:
 
     def _run(self):
         if self.vlm is None:
-            return _sample(self.model, *self.buffers, self.times)
+            return _sample(self.model, *self.buffers, self.times, rtc=self.rtc)
         ids, mask, pixels, proprio, noise = self.buffers
         states = self.vlm(ids, mask, pixels)
-        return _sample(self.model, states, mask, proprio, noise, self.times, cache_kv=True)
+        return _sample(self.model, states, mask, proprio, noise, self.times, cache_kv=True, rtc=self.rtc)
 
     def _capture(self, args, steps):
         device = args[0].device
@@ -153,6 +172,8 @@ class Sparse5ActionGraph:
 
     @torch.no_grad()
     def predict(self, inputs, generator, steps):
+        if not self.accepts(inputs, steps):
+            raise ValueError("Incompatible Sparse5 graph inputs.")
         if self.vlm is None:
             encoded = self.model.forward_vlm(**{
                 k: inputs[k] for k in (
@@ -173,8 +194,18 @@ class Sparse5ActionGraph:
         )[..., :SPEC.action_dim]
         args += (proprio, noise)
         if self.graph is None:
+            self.rtc = None
+            if "action_prefix" in inputs:
+                time_zero = timestep_embedding(
+                    torch.zeros(self.model.num_actions, device=proprio.device),
+                    self.model.action_space.dim_time,
+                ).unsqueeze(0)
+                self.rtc = (inputs["action_prefix"].clone(), inputs["prefix_lengths"].clone(), time_zero)
             self._capture(args, steps)
             self.signature = self._signature(inputs)
+        if self.rtc is not None:
+            self.rtc[0].copy_(inputs["action_prefix"])
+            self.rtc[1].copy_(inputs["prefix_lengths"])
         for dst, src in zip(self.buffers, args, strict=True):
             dst.copy_(src)
         self.graph.replay()

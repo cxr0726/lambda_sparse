@@ -262,6 +262,8 @@ def get_args_parser():
         default=0,
         help="Maximum ground-truth action-prefix length for training-time RTC.",
     )
+    parser.add_argument("--rtc_delay_schedule", choices=("uniform", "sparse5_banded"), default="uniform")
+    parser.add_argument("--rtc_no_prefix_probability", type=float, default=0.5)
     parser.add_argument(
         "--action_expert_noise_samples",
         type=int,
@@ -653,12 +655,58 @@ def parse_validation_metas(values: list[str]) -> dict[str, str]:
     return result
 
 
+def rtc_validation_prefixes(schedule, maximum):
+    """Offline probes only. Deployment can still condition on any trained length."""
+    if schedule != "sparse5_banded":
+        return ()
+    return tuple(p for p in (10, 12) if p <= maximum)
+
+
 def required_validation_metrics(
     split_names,
     action_chunk_mse: bool,
+    rtc_prefixes=(),
 ) -> set[str]:
     suffix = "action_chunk_mse" if action_chunk_mse else "loss_total"
-    return {f"validation/{name}/{suffix}" for name in split_names}
+    keys = {f"validation/{name}/{suffix}" for name in split_names}
+    if action_chunk_mse:
+        # A very short holdout may have zero eligible suffixes. The count
+        # distinguishes that case from a validation run missing RTC metrics.
+        keys.update(f"validation/{name}/rtc_p{p}/suffix_elements"
+                    for name in split_names for p in rtc_prefixes)
+    return keys
+
+
+def _paired_rtc_predictions(policy, inputs, kwargs, targets, valid, prefixes, totals, counts):
+    """Compare teacher-forced and cold predictions on identical suffixes and noise.
+
+    Reuse the VLM features within this one batch. Only the action ODE is
+    repeated, sequentially so the peak batch size stays unchanged.
+    """
+    action_args = {"proprio", "proprio_valid_mask", "action_space_id", "embodiment_id"}
+    encoded = policy.forward_vlm(**{k: v for k, v in inputs.items() if k not in action_args})
+    action_inputs = {k: v for k, v in inputs.items() if k in action_args}
+    generator = kwargs["generator"]
+    seed = generator.initial_seed()
+    cold = policy.generate_actions_from_encoding(encoded, **action_inputs, **kwargs)
+    width = cold.shape[-1]
+    valid_frames = valid.any(dim=-1)
+    for p in prefixes:
+        # Do not turn a padded suffix into a known action or score a shorter
+        # prefix under the requested length. Keep batch positions for same RNG.
+        eligible = valid_frames[:, :p].all(1) & valid_frames[:, p:].any(1)
+        mask = valid[:, p:, :width] & eligible[:, None, None]
+        generator.manual_seed(seed)
+        conditioned = policy.generate_actions_from_encoding(
+            encoded, **action_inputs, **kwargs,
+            action_prefix=targets[:, :p], prefix_lengths=eligible.long() * p,
+        )
+        for name, prediction in (("cold_suffix_mse", cold), ("action_chunk_mse", conditioned)):
+            key = f"rtc_p{p}/{name}"
+            diff = prediction[:, p:].float() - targets[:, p:, :width].float()
+            totals[key] += diff.square().masked_fill(~mask, 0).sum(dtype=torch.float64)
+            counts[key] += mask.sum()
+    return cold
 
 
 def accumulate_action_chunk_mse(predicted, target, action_space_id, valid_mask, specs, totals, counts):
@@ -700,6 +748,7 @@ def run_validation(
     wandb_commit: bool = True,
     ema_policy=None,
     metric_prefix="validation",
+    rtc_prefixes=(),
 ) -> dict[str, float]:
     policy = accelerator.unwrap_model(model)
     was_training = policy.training
@@ -716,6 +765,11 @@ def run_validation(
             if action_chunk_mse:
                 totals["action_chunk_mse"] = torch.zeros_like(totals["loss"])
                 counts["action_chunk_mse"] = torch.zeros_like(totals["loss"])
+                for p in rtc_prefixes:
+                    for suffix in ("action_chunk_mse", "cold_suffix_mse"):
+                        key = f"rtc_p{p}/{suffix}"
+                        totals[key] = torch.zeros_like(totals["loss"])
+                        counts[key] = torch.zeros_like(totals["loss"])
             for spec in policy.action_space.specs.values():
                 for suffix in ("", *(f"/{spec.name}/{b.name}" for b in spec.blocks)):
                     for metric in ("original_scale_mae", "original_scale_mse"):
@@ -780,13 +834,16 @@ def run_validation(
                         + accelerator.process_index * 1_000_000
                         + batch_index
                     )
+                    kwargs = dict(steps=action_chunk_steps, num_samples=action_chunk_samples,
+                                  generator=generator)
                     with accelerator.autocast():
-                        predicted_action = policy.generate_actions(
-                            **generation_inputs,
-                            steps=action_chunk_steps,
-                            num_samples=action_chunk_samples,
-                            generator=generator,
-                        )
+                        if rtc_prefixes:
+                            predicted_action = _paired_rtc_predictions(
+                                policy, generation_inputs, kwargs, inputs["action"],
+                                inputs["action_valid_mask"], rtc_prefixes, totals, counts,
+                            )
+                        else:
+                            predicted_action = policy.generate_actions(**generation_inputs, **kwargs)
                     accumulate_action_chunk_mse(
                         predicted_action,
                         inputs["action"],
@@ -854,6 +911,11 @@ def run_validation(
                 packed_names.index("loss")
             ].item()
             if action_chunk_mse:
+                for p in rtc_prefixes:
+                    key = f"rtc_p{p}/action_chunk_mse"
+                    logs[f"validation/{split_name}/rtc_p{p}/suffix_elements"] = int(
+                        global_counts[packed_names.index(key)].item()
+                    )
                 logs[f"validation/{split_name}/action_chunk_samples"] = int(
                     action_chunk_samples
                 )
@@ -873,7 +935,7 @@ def run_validation(
             accelerator, ema_policy, processor, dataloaders, global_step,
             noise_samples, seed, max_batches, action_chunk_mse,
             action_chunk_samples, action_chunk_steps, wandb_commit,
-            metric_prefix="validation_ema"))
+            metric_prefix="validation_ema", rtc_prefixes=rtc_prefixes))
     return logs
 
 
@@ -1004,6 +1066,14 @@ def load_training_checkpoint(
         with config_path.open(encoding="utf-8") as file:
             stored_config = json.load(file)
             stored_batch = stored_config.get("batch_size")
+    for key, default in (
+        ("rtc_max_delay", 0),
+        ("rtc_delay_schedule", "uniform"),
+        ("rtc_no_prefix_probability", 0.5),
+    ):
+        previous = stored_config.get(key, state.get(key, default))
+        if previous != getattr(args, key, default):
+            raise ValueError(f"Resume checkpoint {key} differs. Use a separate output for a new fit.")
     if stored_config.get("fp32_trainable_params", False) != getattr(args, "fp32_trainable_params", False):
         raise ValueError("Resume checkpoint fp32_trainable_params differ. Start a new experiment in a separate output.")
     if stored_config.get("vlm_lora") != getattr(args, "vlm_lora", None):
@@ -1079,6 +1149,11 @@ def _publish_policy(policy, path: Path, args) -> None:
         for key, value in state.items():
             if value.is_floating_point() and value.dtype != dtype:
                 state[key] = value.to(device="cpu", dtype=dtype)
+    if getattr(args, "rtc_max_delay", 0) or hasattr(getattr(policy, "config", None), "rtc_training_max_delay"):
+        # The standalone model and EMA export may travel without training_config.json.
+        policy.config.rtc_training_max_delay = args.rtc_max_delay
+        policy.config.rtc_delay_schedule = args.rtc_delay_schedule
+        policy.config.rtc_no_prefix_probability = args.rtc_no_prefix_probability
     policy.save_pretrained(path, safe_serialization=True, state_dict=state)
 
 
@@ -1146,6 +1221,8 @@ def save_training_checkpoint(
                 "training_contract": f"lambda0_{args.prediction_type}_v1",
                 "prediction_type": args.prediction_type,
                 "rtc_max_delay": int(args.rtc_max_delay),
+                "rtc_delay_schedule": args.rtc_delay_schedule,
+                "rtc_no_prefix_probability": args.rtc_no_prefix_probability,
                 "action_expert_noise_samples": int(
                     args.action_expert_noise_samples
                 ),
@@ -1296,6 +1373,7 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
     if sparse5_training is not None:
         logger.info("Sparse5 train sampling: %s", sparse5_training.summary)
     validation_metas = parse_validation_metas(args.validation_metas_path)
+    rtc_prefixes = rtc_validation_prefixes(args.rtc_delay_schedule, args.rtc_max_delay)
     validation_dataloaders = {
         name: create_dataloader(
             batch_size=args.batch_size,
@@ -1389,6 +1467,7 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
                     required_metrics = required_validation_metrics(
                         validation_dataloaders,
                         args.validation_action_chunk_mse,
+                        rtc_prefixes,
                     )
                     if (
                         validation_step == global_step
@@ -1421,6 +1500,7 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
                     args.validation_action_chunk_samples,
                     args.validation_action_chunk_steps,
                     wandb_commit=False,
+                    rtc_prefixes=rtc_prefixes,
                     ema_policy=ema_model.module if ema_model is not None else None,
                 )
                 if accelerator.is_main_process:
@@ -1493,6 +1573,7 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
             args.validation_action_chunk_samples,
             args.validation_action_chunk_steps,
             wandb_commit=False,
+            rtc_prefixes=rtc_prefixes,
             ema_policy=ema_model.module if ema_model is not None else None,
         )
         if accelerator.is_main_process:
@@ -1523,6 +1604,7 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
                     required_metrics = required_validation_metrics(
                         validation_dataloaders,
                         args.validation_action_chunk_mse,
+                        rtc_prefixes,
                     )
                     if (
                         isinstance(candidate_logs, dict)
@@ -1553,6 +1635,7 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
                     args.validation_action_chunk_mse,
                     args.validation_action_chunk_samples,
                     args.validation_action_chunk_steps,
+                    rtc_prefixes=rtc_prefixes,
                     ema_policy=ema_model.module if ema_model is not None else None,
                 )
                 if accelerator.is_main_process:
@@ -1655,6 +1738,8 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
                 loss_dict = model(
                     **inputs,
                     rtc_max_delay=args.rtc_max_delay,
+                    rtc_delay_schedule=args.rtc_delay_schedule,
+                    rtc_no_prefix_probability=args.rtc_no_prefix_probability,
                     sparse5_block_weights=getattr(args, "sparse5_block_weights", False),
                     action_expert_noise_samples=(
                         args.action_expert_noise_samples
@@ -1820,6 +1905,7 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
                 args.validation_action_chunk_samples,
                 args.validation_action_chunk_steps,
                 wandb_commit=(global_step == args.iters),
+                rtc_prefixes=rtc_prefixes,
                 ema_policy=ema_model.module if ema_model is not None else None,
             )
             if accelerator.is_main_process:
@@ -1891,6 +1977,12 @@ def main(args) -> None:
             "--rtc_max_delay must be in [0,num_actions) so every sample "
             "retains a supervised suffix."
         )
+    if not 0 <= args.rtc_no_prefix_probability <= 1:
+        raise ValueError("--rtc_no_prefix_probability must be in [0,1].")
+    if args.rtc_delay_schedule == "sparse5_banded" and (
+        args.rtc_max_delay > 18 or args.trainable_action_space_ids != [6]
+    ):
+        raise ValueError("sparse5_banded needs action space 6 and rtc_max_delay <= 18.")
     if args.action_expert_noise_samples <= 0:
         raise ValueError("--action_expert_noise_samples must be positive.")
     if args.validation_metas_path and args.validation_interval <= 0:

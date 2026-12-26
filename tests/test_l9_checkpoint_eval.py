@@ -36,6 +36,58 @@ class L9HookTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "l9_checkpoint_eval"):
             validate_settings(dict(settings, l9_checkpoint_eval="false"))
 
+    def test_rtc_recipe_retains_l9_data_and_uses_conservative_action_schedule(self):
+        root = Path(__file__).resolve().parents[1] / "configs/lambda0/posttrain/partymimic_l9"
+        stem = "sparse5_midtrain100k_lora_r32_p1a"
+        previous = json.loads((root / f"{stem}.train.json").read_text())
+        current = json.loads((root / f"{stem}_rtc18.train.json").read_text())
+        self.assertNotEqual(previous.pop("output"), current.pop("output"))
+        self.assertFalse(previous.pop("rtc"))
+        self.assertTrue(current.pop("rtc"))
+        self.assertEqual(current["training"].pop("rtc_max_delay"), 18)
+        self.assertEqual(current["training"].pop("rtc_delay_schedule"), "sparse5_banded")
+        self.assertEqual(current["training"].pop("rtc_no_prefix_probability"), 0.2)
+        training = current["training"]
+        self.assertEqual(training["validation_interval"], 1000)
+        self.assertEqual(training["iters"], 30_000)
+        self.assertTrue(training["l9_checkpoint_eval"])
+        self.assertAlmostEqual(training["learning_rate"] * training["vlm_lora"]["lr_coef"], 3e-5)
+        self.assertAlmostEqual(training["learning_rate"] * training["vlm_lr_coef"], 1e-5)
+        previous["training"].update(
+            learning_rate=5e-5, vlm_lr_coef=0.2, warmup_steps=500,
+            new_module_warmup_steps=500, save_interval=10_000,
+        )
+        previous["training"]["vlm_lora"]["lr_coef"] = 0.6
+        self.assertEqual(current, previous)
+
+    def test_hook_selects_rtc_for_trained_checkpoints_only(self):
+        output = self.root / "eval"
+        (output / self.checkpoint.name).mkdir(parents=True)
+        script = self.root / "print_args.py"
+        script.write_text(
+            "import os, sys, json\n"
+            "print(json.dumps([sys.argv[1:], os.environ.get('L9_ACTION_BACKEND')]))\n"
+        )
+        paths = {"openlambda_root": self.root, "partymimic_root": self.root,
+                     "partymimic_python": Path(sys.executable), "script": script}
+        for maximum, override, expected in (
+            (0, {}, None), (18, {}, "rtc_sync"),
+            (18, {"L9_EVAL_PROTOCOL": "rtc_async", "L9_ACTION_BACKEND": "eager"}, "rtc_async"),
+        ):
+            (self.checkpoint / "state.json").write_text(json.dumps({"rtc_max_delay": maximum}))
+            with patch.dict(os.environ, override, clear=True), patch.object(
+                l9_eval, "evaluation_paths", return_value=paths
+            ):
+                l9_eval._launch(self.checkpoint, output, "cuda:0")
+            line = (output / self.checkpoint.name / "runner.log").read_text().splitlines()[-1]
+            command, backend = json.loads(line)
+            if expected:
+                self.assertEqual(command[-2:], ["--protocol", expected])
+                self.assertEqual(backend, override.get("L9_ACTION_BACKEND", "combined"))
+            else:
+                self.assertNotIn("--protocol", command)
+                self.assertIsNone(backend)
+
     def test_round1_uses_repo_json_without_cli_hyperparameters(self):
         project = Path(__file__).resolve().parents[1]
         relative = Path("configs/lambda0/posttrain/partymimic_l9")

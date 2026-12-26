@@ -422,6 +422,7 @@ class Lambda0(PreTrainedModel):
         action_expert_noise_samples: int = 1,
         noise_seed: int | None = None,
         sparse5_block_weights: bool = False,
+        rtc_delay_schedule: str = "uniform",
     ) -> dict[str, torch.Tensor]:
         encoded = self.forward_vlm(
             input_ids=input_ids,
@@ -516,7 +517,8 @@ class Lambda0(PreTrainedModel):
         # Draw after expansion: every noise replica has independent time/prefix.
         from .flow_matching import sample_flow_conditions
         sample_timestep, prefix_mask = sample_flow_conditions(
-            action_valid_mask, int(rtc_max_delay), rtc_no_prefix_probability, generator
+            action_valid_mask, int(rtc_max_delay), rtc_no_prefix_probability, generator,
+            delay_schedule=rtc_delay_schedule,
         )
         sample_timestep = sample_timestep.to(action.dtype)
 
@@ -590,7 +592,29 @@ class Lambda0(PreTrainedModel):
             aux_image_grid_thw=aux_image_grid_thw,
             aux_image_owner=aux_image_owner,
         )
-        batch_size = input_ids.shape[0]
+        return self.generate_actions_from_encoding(
+            encoded, proprio, action_space_id, proprio_valid_mask=proprio_valid_mask,
+            embodiment_id=embodiment_id, steps=steps, num_samples=num_samples,
+            generator=generator, action_prefix=action_prefix, prefix_lengths=prefix_lengths,
+        )
+
+    @torch.no_grad()
+    def generate_actions_from_encoding(
+        self,
+        encoded: dict[str, Any],
+        proprio: torch.Tensor,
+        action_space_id: torch.LongTensor,
+        *,
+        proprio_valid_mask: torch.BoolTensor | None = None,
+        embodiment_id: torch.LongTensor | None = None,
+        steps: int = 10,
+        num_samples: int = 1,
+        generator: torch.Generator | list[torch.Generator] | None = None,
+        action_prefix: torch.Tensor | None = None,
+        prefix_lengths: torch.LongTensor | None = None,
+    ) -> torch.Tensor:
+        """Reuse one observation's VLM encoding for paired RTC validation."""
+        batch_size = proprio.shape[0]
         observation_batch_size = batch_size
         if embodiment_id is None:
             raise ValueError("embodiment_id is required.")

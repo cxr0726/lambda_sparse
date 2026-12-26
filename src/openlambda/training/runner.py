@@ -136,6 +136,19 @@ def resolve_pretrain(cli, config, cfg_path):
 def validate_settings(settings):
     """Fail on malformed JSON before allocating the model."""
     validate_sparse5_settings(settings)
+    schedule = settings.get("rtc_delay_schedule", "uniform")
+    delay = settings.get("rtc_max_delay", 0)
+    if type(delay) is not int or not 0 <= delay < settings.get("num_actions", 50):
+        raise ValueError("training.rtc_max_delay must be an integer in [0,num_actions).")
+    if schedule not in ("uniform", "sparse5_banded"):
+        raise ValueError("Unknown training.rtc_delay_schedule.")
+    if schedule == "sparse5_banded" and (
+        delay > 18 or settings.get("trainable_action_space_ids") != [6]
+    ):
+        raise ValueError("sparse5_banded needs action space 6 and rtc_max_delay <= 18.")
+    probability = settings.get("rtc_no_prefix_probability", 0.5)
+    if type(probability) not in (float, int) or not 0 <= probability <= 1:
+        raise ValueError("training.rtc_no_prefix_probability must be in [0,1].")
     if "vlm_lora" in settings:
         from .lora import validate_lora_settings
         validate_lora_settings(settings)
@@ -205,7 +218,8 @@ def resolve_experiment(cli):
     allowed_overrides = {"image_max_pixels", "spatial_image_aug", "learning_rate", "vlm_lr_coef", "conditioning_lr_coef", "weight_decay", "betas",
                          "max_grad_norm", "iters", "warmup_steps", "new_module_warmup_steps", "min_lr_ratio", "ema_decay",
                          "freeze_vlm", "vlm_lora", "proprio_augmentation", "sparse5_static_tail_weight", "sparse5_block_weights", *CHECKPOINT_EVAL_FLAGS,
-                         "sparse5_regrasp_entry_share",
+                         "sparse5_regrasp_entry_share", "rtc_max_delay", "rtc_delay_schedule",
+                         "rtc_no_prefix_probability",
                          "validation_interval", "validation_samples_per_episode", "validation_max_batches",
                          "validation_action_chunk_steps", "save_interval", "log_interval", "num_workers",
                          "gradient_checkpointing", "action_expert_gradient_checkpointing", "mixed_precision",
@@ -252,12 +266,22 @@ def resolve_experiment(cli):
     for key in CHECKPOINT_EVAL_FLAGS:
         if getattr(cli, key, None) is not None:
             settings[key] = getattr(cli, key)
-    settings["rtc_max_delay"] = 8 if rtc else 0
+    # Keep the generic RTC recipe (uniform up to 8, 50% cold). --no-rtc also
+    # disables the optional validation sweep when comparing the same recipe.
+    schedule = overrides.get("rtc_delay_schedule", "uniform") if rtc else "uniform"
+    banded = schedule == "sparse5_banded"
+    settings["rtc_delay_schedule"] = schedule
+    settings["rtc_max_delay"] = overrides.get("rtc_max_delay", 18 if banded else 8) if rtc else 0
+    settings["rtc_no_prefix_probability"] = (
+        overrides.get("rtc_no_prefix_probability", 0.2 if banded else 0.5) if rtc else 0.5
+    )
     validate_settings(settings)
+    if rtc and not settings["rtc_max_delay"]:
+        raise ValueError("rtc=true requires a positive training.rtc_max_delay.")
     if any(settings.get(key) for key in CHECKPOINT_EVAL_FLAGS) and (
-        stage != "posttrain" or rtc or settings.get("trainable_action_space_ids") != [6]
+        stage != "posttrain" or settings.get("trainable_action_space_ids") != [6]
     ):
-        raise ValueError("PartyMimic checkpoint evaluation needs non-RTC Sparse5 posttraining (id 6).")
+        raise ValueError("PartyMimic checkpoint evaluation needs Sparse5 posttraining (id 6).")
     data, data_root, output = path_option("data"), path_option("data_root"), path_option("output")
     package_root = Path(__file__).resolve().parents[1]
     if output.is_relative_to(package_root):
@@ -307,7 +331,12 @@ def resolve_experiment(cli):
             if model_config.get("model_type") != "lambda0" or not (model_path / "training_config.json").is_file():
                 raise ValueError("Posttrain initialization requires a local published Lambda0 checkpoint.")
             parent = json.loads((model_path / "training_config.json").read_text())
-            if parent.get("release_stage") != "posttrain" or parent.get("initialization") == "posttrain":
+            # A recovery checkpoint may seed an explicit Sparse5 RTC fit.
+            # Keep the original restriction on chaining recovery rounds.
+            from_recovery = banded and not parent.get("rtc_max_delay", 0)
+            if parent.get("release_stage") != "posttrain" or (
+                parent.get("initialization") == "posttrain" and not from_recovery
+            ):
                 raise ValueError("Use the original round-0 posttrain policy, not a subsequent recovery round.")
             if settings.get("reset_action_space_ids"):
                 raise ValueError("Posttrain warm start cannot reset action projections.")
@@ -354,11 +383,16 @@ def main(argv=None):
     resolved = resolve_experiment(cli)
     if cli.check_only:
         settings = resolved["training"]
-        if settings.get("t2_checkpoint_eval"):
-            from .l9_eval import evaluation_paths
-            resolved["t2_checkpoint_eval_paths"] = {
-                key: str(path) for key, path in evaluation_paths("t2").items()
+        if settings.get("t2_checkpoint_eval") or (
+            settings.get("l9_checkpoint_eval") and settings.get("rtc_max_delay", 0)
+        ):
+            from .l9_eval import evaluation_paths, rtc_eval_options
+            task = "t2" if settings.get("t2_checkpoint_eval") else "l9"
+            resolved[f"{task}_checkpoint_eval_paths"] = {
+                key: str(path) for key, path in evaluation_paths(task).items()
             }
+            if settings.get("rtc_max_delay", 0):
+                resolved["rtc_checkpoint_eval"] = rtc_eval_options(task, settings["rtc_max_delay"])
         if any(key in settings for key in ("proprio_augmentation", "sparse5_static_tail_weight",
                                            "sparse5_regrasp_entry_share")):
             from ..data.dataset import InfiniteDataReader

@@ -150,8 +150,12 @@ summary.write_text('{}')
         self.assertEqual(resolved["training"]["gradient_accumulation_steps"], 4)
         with self.assertRaisesRegex(ValueError, "only one"):
             check("--l9-checkpoint-eval")
-        with self.assertRaisesRegex(ValueError, "non-RTC"):
-            check("--rtc")
+        cfg["training"].update(rtc_max_delay=18, rtc_delay_schedule="sparse5_banded")
+        path.write_text(json.dumps(cfg))
+        rtc = check("--rtc")["training"]
+        self.assertTrue(rtc["t2_checkpoint_eval"])
+        self.assertEqual(rtc["rtc_max_delay"], 18)
+        self.assertEqual(rtc["rtc_no_prefix_probability"], 0.2)
         self.manifest.unlink()
         with self.assertRaisesRegex(FileNotFoundError, "huscale_t2_eval.json"):
             check()

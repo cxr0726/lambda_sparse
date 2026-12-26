@@ -1,5 +1,9 @@
 # L-9 P1-A 训练
 
+## Training-Time RTC
+
+首轮使用 200 条数据从 midtrain 100k 训练，见 [LoRA32 RTC18 独立配置](sparse5_midtrain100k_lora_r32_p1a_rtc18.train.json) 和[启动及验证说明](../../../../docs/sparse5_training_time_rtc.md)。下面的非 RTC 配方继续作为对照。
+
 ## LoRA32 的训练精度和实验顺序
 
 [30k](sparse5_midtrain100k_lora_r32_p1a.train.json) 和 [Round 1](sparse5_lora32_recovery_round1.train.json) 共用 `training.fp32_trainable_params=true`。先按基座精度加载并确定冻结范围，再提升可训练参数。原始 BF16 权重已丢失的尾数无法恢复。冻结的 VLM 仍用 BF16，前向使用 BF16 混合精度。可训练权重、梯度与 AdamW 一阶和二阶矩使用 FP32。其他配置默认关闭此开关。

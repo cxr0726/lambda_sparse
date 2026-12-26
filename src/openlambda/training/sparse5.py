@@ -36,8 +36,6 @@ def validate_sparse5_warm_start(model_path, model_config, bundle, settings):
     specs = action_space_specs_from_config(model_config.get("action_space_specs", []))
     if specs.get(spec.id) != spec:
         raise ValueError("Sparse5 warm start requires a trained 53D head in the source checkpoint.")
-    if settings["rtc_max_delay"]:
-        raise ValueError("Sparse5 recovery training requires rtc=false.")
 
     def transform(path):
         stats = json.loads(path.read_text())

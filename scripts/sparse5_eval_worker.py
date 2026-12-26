@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Persistent GPU inference worker for non-RTC Lambda0 Sparse5 (id=6, 46D/53D) closed-loop eval.
+"""Persistent GPU inference worker for Lambda0 Sparse5 (id=6, 46D/53D) closed-loop eval.
 
 Communicates with a MuJoCo simulator process over binary length-prefixed stdin/stdout pipes
 so `openlambda/.venv` (PyTorch + Qwen3.5 + FLA) and `PartyMimic/.venv` (MuJoCo + ONNX) stay
@@ -9,6 +9,9 @@ completely isolated without a TCP server. Set L9_ACTION_BACKEND to cudagraph for
 Wire protocol (both directions):
   [4-byte big-endian uint32 header_len][UTF-8 JSON header][optional raw payload bytes]
   predict_batch uses seeds[B], proprio46[B,46] and raw uint8 RGB[B,H,W,3].
+  Optional RTC prefix_len (batch: prefix_lengths[B]) appends physical action
+  rows after all RGB bytes, packed in request order as little-endian float32
+  [sum(lengths),53]. Each prefix uses its observation's Sparse5 coordinates.
   Rows share the instruction and ODE step count. Output is float32[B,50,53].
 All diagnostic logging goes strictly to stderr.
 """
@@ -26,7 +29,6 @@ from typing import Any
 
 import numpy as np
 import torch
-
 from lambda0.data.normalization import DatasetNormalizer
 from lambda0.inference.sparse5_graph import Sparse5ActionGraph
 from lambda0.inference.sparse5_template import Sparse5TemplateCache
@@ -39,8 +41,69 @@ from lambda0.models.modeling_lambda0 import Lambda0
 from lambda0.models.processing_lambda0 import Lambda0Processor
 from lambda0.training.engine import resolve_dtype
 
-
 BACKENDS = ("eager", "cudagraph", "combined")
+
+
+def _rtc_config(model_path: Path) -> tuple[int, str]:
+    """Cross-check online exports, while allowing standalone and EMA model folders."""
+    metadata = {}
+    for filename, delay_key in (
+        ("training_config.json", "rtc_max_delay"),
+        ("config.json", "rtc_training_max_delay"),
+    ):
+        path = model_path / filename
+        if not path.is_file():
+            continue
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(cfg, dict):
+            raise ValueError(f"Expected a JSON object in {path}.")
+        # Older exports have only the training setting. New EMA exports carry
+        # all three fields in config.json without a sibling training config.
+        for field in (delay_key, "rtc_delay_schedule", "rtc_no_prefix_probability"):
+            if field not in cfg:
+                continue
+            key = "rtc_max_delay" if field == delay_key else field
+            value = cfg[field]
+            if key == "rtc_max_delay" and (type(value) is not int or not 0 <= value < 50):
+                raise ValueError(f"{filename} requires integer {field} in [0,49].")
+            if key == "rtc_no_prefix_probability" and (
+                type(value) not in (int, float) or not 0 <= value <= 1
+            ):
+                raise ValueError(f"Invalid {field} in {filename}.")
+            if key in metadata and value != metadata[key]:
+                raise ValueError(f"RTC metadata mismatch for {key} between training_config.json and config.json.")
+            metadata[key] = value
+    maximum = metadata.get("rtc_max_delay", 0)
+    schedule = metadata.get("rtc_delay_schedule", "uniform")
+    if schedule not in ("uniform", "sparse5_banded") or (schedule == "sparse5_banded" and maximum > 18):
+        raise ValueError(f"Invalid RTC schedule {schedule!r} for maximum prefix {maximum}.")
+    return maximum, schedule
+
+
+def _check_lengths(lengths, n, maximum):
+    if (
+        not isinstance(lengths, list) or len(lengths) != n
+        or any(type(p) is not int or not 0 <= p <= maximum for p in lengths)
+    ):
+        raise ValueError(f"Expected {n} integer RTC prefix lengths in [0,{maximum}].")
+
+
+def _physical_prefixes(prefixes, lengths, n, maximum):
+    """Validate before normalizing. Keep only real rows for each request."""
+    if prefixes is None:
+        if lengths is not None:
+            raise ValueError("prefix_lengths requires action_prefix_phys.")
+        return None, [0] * n
+    rows = np.asarray(prefixes, dtype=np.float32)
+    if (
+        rows.ndim != 3 or rows.shape[0] != n or rows.shape[2] != 53
+        or rows.shape[1] > 50 or not np.isfinite(rows).all()
+    ):
+        raise ValueError("Expected finite [B,P,53] physical action prefixes.")
+    if lengths is None:
+        lengths = [rows.shape[1]] * n
+    _check_lengths(lengths, n, min(maximum, rows.shape[1]))
+    return rows, lengths
 
 
 def _read_exact(stream, n: int) -> bytes:
@@ -80,6 +143,9 @@ def _write_packet(stream, header: dict[str, Any], payload: bytes = b"") -> None:
 class _MockPolicy:
     """Deterministic zero-action mock for fast CPU protocol/pipeline unit tests."""
 
+    rtc_training_max_delay = 49
+    rtc_delay_schedule = "mock"
+
     def __init__(self, normalizer: DatasetNormalizer | None):
         self.normalizer = normalizer
 
@@ -91,6 +157,7 @@ class _MockPolicy:
         *,
         ode_steps: int,
         seed: int,
+        action_prefix_phys: np.ndarray | None = None,
     ) -> tuple[np.ndarray, float]:
         t0 = time.perf_counter()
         if self.normalizer is not None:
@@ -106,21 +173,36 @@ class _MockPolicy:
             action[:, 26] = 0.75
             action[:, 35] = 0.05
             action[:, 44] = 0.05
+        if action_prefix_phys is not None:
+            rows, lengths = _physical_prefixes(
+                np.asarray(action_prefix_phys)[None], None, 1, self.rtc_training_max_delay
+            )
+            action[:lengths[0]] = rows[0]
         return action.astype(np.float32), (time.perf_counter() - t0) * 1000.0
 
-    def predict_batch(self, rgb, proprio46, instruction, *, ode_steps, seeds):
+    def predict_batch(self, rgb, proprio46, instruction, *, ode_steps, seeds,
+                      action_prefix_phys=None, prefix_lengths=None):
         action, ms = self.predict(
             rgb[0], proprio46[0], instruction, ode_steps=ode_steps, seed=seeds[0]
         )
-        return np.repeat(action[None], len(seeds), axis=0), ms
+        actions = np.repeat(action[None], len(seeds), axis=0)
+        rows, lengths = _physical_prefixes(
+            action_prefix_phys, prefix_lengths, len(seeds), self.rtc_training_max_delay
+        )
+        for i, p in enumerate(lengths):
+            if p:
+                actions[i, :p] = rows[i, :p]
+        return actions, ms
 
 
 class _Lambda0Sparse5Policy:
-    """Synchronous non-RTC Lambda0 id=6 (46D dual-path proprio -> 50x53D) inference wrapper."""
+    """Lambda0 id=6 (46D dual-path proprio -> 50x53D) inference wrapper."""
 
     action_graph: Sparse5ActionGraph | None = None
     templates: Sparse5TemplateCache | None = None
     last_backend = "eager"
+    rtc_training_max_delay = 0
+    rtc_delay_schedule = "uniform"
 
     def __init__(
         self,
@@ -134,6 +216,7 @@ class _Lambda0Sparse5Policy:
     ):
         from transformers.models.qwen3_5.modeling_qwen3_5 import is_fast_path_available
 
+        self.rtc_training_max_delay, self.rtc_delay_schedule = _rtc_config(model_path)
         self.fla_fast_path = bool(is_fast_path_available)
         if require_fla and not self.fla_fast_path:
             raise RuntimeError(
@@ -189,10 +272,12 @@ class _Lambda0Sparse5Policy:
         *,
         ode_steps: int,
         seed: int,
+        action_prefix_phys: np.ndarray | None = None,
     ) -> tuple[np.ndarray, float]:
         actions, ms = self.predict_batch(
             rgb[None], np.asarray(proprio46).reshape(1, -1), instruction,
             ode_steps=ode_steps, seeds=[int(seed)],
+            action_prefix_phys=None if action_prefix_phys is None else np.asarray(action_prefix_phys)[None],
         )
         return actions[0], ms
 
@@ -205,9 +290,14 @@ class _Lambda0Sparse5Policy:
         *,
         ode_steps: int,
         seeds: list[int],
+        action_prefix_phys: np.ndarray | None = None,
+        prefix_lengths: list[int] | None = None,
     ) -> tuple[np.ndarray, float]:
         t0 = time.perf_counter()
         n = len(seeds)
+        rows, lengths = _physical_prefixes(
+            action_prefix_phys, prefix_lengths, n, self.rtc_training_max_delay
+        )
         if not n or rgb.ndim != 4 or rgb.shape[0] != n or rgb.shape[-1] != 3 or rgb.dtype != np.uint8:
             raise ValueError("Expected one uint8 (H, W, 3) RGB frame per seed.")
         p46 = np.asarray(proprio46, dtype=np.float32)
@@ -250,13 +340,24 @@ class _Lambda0Sparse5Policy:
         gen_inputs["action_space_id"] = self.action_space_id.expand(n)
         gen_inputs["embodiment_id"] = self.embodiment_id.expand(n)
 
+        if self.rtc_training_max_delay:
+            # The graph signature must not depend on the current prefix
+            # length. Cold starts use the same buffers with length zero.
+            fixed = np.zeros((n, 50, 53), dtype=np.float32)
+            for i, p in enumerate(lengths):
+                if p:
+                    fixed[i, :p] = self.normalizer.normalize_action(rows[i, :p])
+            if not np.isfinite(fixed).all():
+                raise ValueError("Nonfinite normalized RTC prefix.")
+            gen_inputs["action_prefix"] = torch.from_numpy(fixed).to(self.device)
+            gen_inputs["prefix_lengths"] = torch.tensor(lengths, dtype=torch.long, device=self.device)
+
         generators = [torch.Generator(device=self.device).manual_seed(seed) for seed in seeds]
         autocast_ctx = (
             torch.amp.autocast("cuda", dtype=torch.bfloat16)
             if self.device.type == "cuda"
             else torch.amp.autocast("cpu", enabled=False)
         )
-        # Strictly synchronous non-RTC inference (action_prefix=None)
         with autocast_ctx:
             if graph is not None and graph.accepts(gen_inputs, ode_steps):
                 pred = graph.predict(gen_inputs, generators[0], ode_steps)
@@ -273,6 +374,12 @@ class _Lambda0Sparse5Policy:
             torch.cuda.synchronize(self.device)
         pred_norm = pred[:, :, :53].detach().float().cpu().numpy()
         pred_phys = self.normalizer.denormalize_action(pred_norm).astype(np.float32)
+        for i, p in enumerate(lengths):
+            if p:
+                if not np.array_equal(pred_norm[i, :p], fixed[i, :p]):
+                    raise ValueError("RTC sampler changed a committed prefix.")
+                # Avoid rounding the committed physical rows through q01/q99.
+                pred_phys[i, :p] = rows[i, :p]
         return pred_phys, (time.perf_counter() - t0) * 1000.0
 
 
@@ -298,7 +405,14 @@ def _warmup(policy, backend: str, steps: int) -> str | None:
     def samples():
         for i in range(2):
             image = 255 - rgb if i and backend == "combined" else rgb + i
-            yield policy.predict(image, state + i * 0.01, task, ode_steps=steps, seed=i)[0]
+            prefix = None
+            if i and policy.rtc_training_max_delay:
+                prefix = policy.normalizer.denormalize_action(
+                    np.full((policy.rtc_training_max_delay, 53), 0.25, dtype=np.float32)
+                )
+            yield policy.predict(
+                image, state + i * 0.01, task, ode_steps=steps, seed=i, action_prefix_phys=prefix
+            )[0]
 
     reference = list(samples())
     try:
@@ -318,25 +432,55 @@ def _warmup(policy, backend: str, steps: int) -> str | None:
     return None
 
 
+def _split_payload(policy, header, payload, rgb_bytes, n):
+    if header["cmd"] == "predict":
+        if "prefix_lengths" in header:
+            raise ValueError("predict takes prefix_len.")
+        lengths = [header.get("prefix_len", 0)]
+    else:
+        if "prefix_len" in header:
+            raise ValueError("predict_batch takes prefix_lengths.")
+        lengths = header.get("prefix_lengths", [0] * n)
+    _check_lengths(lengths, n, policy.rtc_training_max_delay)
+    if len(payload) != rgb_bytes + 4 * 53 * sum(lengths):
+        raise ValueError("RGB and RTC prefix payload size mismatch.")
+    rgb = np.frombuffer(payload, dtype=np.uint8, count=rgb_bytes)
+    if not any(lengths):
+        return rgb, {}
+    packed = np.frombuffer(payload, dtype="<f4", offset=rgb_bytes).reshape(-1, 53)
+    if not np.isfinite(packed).all():
+        raise ValueError("Nonfinite physical RTC prefix.")
+    if header["cmd"] == "predict":
+        return rgb, {"action_prefix_phys": packed}
+    rows = np.zeros((n, max(lengths), 53), dtype=np.float32)
+    start = 0
+    for i, p in enumerate(lengths):
+        rows[i, :p] = packed[start:start + p]
+        start += p
+    return rgb, {"action_prefix_phys": rows, "prefix_lengths": lengths}
+
+
 def _predict_packet(policy, header, payload, default_steps):
     height, width = int(header["height"]), int(header["width"])
     if min(height, width) <= 0:
         raise ValueError("RGB dimensions must be positive.")
-    rgb = np.frombuffer(payload, dtype=np.uint8)
     p46 = np.asarray(header["proprio46"], dtype=np.float32)
     instruction = str(header["instruction"])
     steps = int(header.get("ode_steps", default_steps))
     if header["cmd"] == "predict":
+        rgb, extra = _split_payload(policy, header, payload, height * width * 3, 1)
         return policy.predict(
-            rgb.reshape(height, width, 3), p46, instruction, ode_steps=steps, seed=int(header.get("seed", 0))
+            rgb.reshape(height, width, 3), p46, instruction, ode_steps=steps, seed=int(header.get("seed", 0)),
+            **extra,
         )
     seeds = header["seeds"]
     if not isinstance(seeds, list) or not seeds or any(type(s) is not int for s in seeds):
         raise ValueError("predict_batch requires a nonempty integer seeds array.")
     if p46.shape != (len(seeds), 46) or not np.isfinite(p46).all():
         raise ValueError("predict_batch requires one finite 46D proprio row per seed.")
+    rgb, extra = _split_payload(policy, header, payload, len(seeds) * height * width * 3, len(seeds))
     return policy.predict_batch(
-        rgb.reshape(len(seeds), height, width, 3), p46, instruction, ode_steps=steps, seeds=seeds
+        rgb.reshape(len(seeds), height, width, 3), p46, instruction, ode_steps=steps, seeds=seeds, **extra,
     )
 
 
@@ -424,10 +568,14 @@ def main() -> None:
             "proprio_dim": 46,
             "action_dim": 53,
             "dual_path_id6": True,
-            "rtc": False,
+            "rtc": bool(policy.rtc_training_max_delay),
             "vram_gb": vram_gb,
         }
 
+    ready.update(
+        rtc_training_max_delay=policy.rtc_training_max_delay,
+        rtc_delay_schedule=policy.rtc_delay_schedule,
+    )
     _write_packet(stdout, ready)
 
     while True:

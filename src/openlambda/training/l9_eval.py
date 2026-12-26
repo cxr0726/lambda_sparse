@@ -15,6 +15,26 @@ import torch
 EVAL_TIMEOUT = 2 * 60 * 60
 
 
+def rtc_eval_options(task: str, maximum: int) -> dict[str, str]:
+    """Expose inherited protocol overrides in the preflight and training logs."""
+    prefix = task.upper()
+    protocol = os.getenv(f"{prefix}_EVAL_PROTOCOL", "rtc_sync")
+    if protocol not in ("strict25", "legacy15", "rtc_sync", "rtc_async"):
+        raise ValueError(f"Unknown {prefix}_EVAL_PROTOCOL={protocol!r}")
+    backend = os.getenv("L9_ACTION_BACKEND", "combined")
+    if backend not in ("eager", "cudagraph", "combined"):
+        raise ValueError(f"Unknown L9_ACTION_BACKEND={backend!r}")
+    if protocol in ("rtc_sync", "rtc_async"):
+        delay = int(os.getenv(f"{prefix}_RTC_SIM_DELAY", "7" if protocol == "rtc_async" else "0"))
+        lock = int(os.getenv(f"{prefix}_RTC_LOCK_BUFFER", "10"))
+        if delay + lock > maximum:
+            raise ValueError(
+                f"{prefix} eval prefix {delay + lock} exceeds trained maximum {maximum}. "
+                f"Set {prefix}_RTC_LOCK_BUFFER or {prefix}_RTC_SIM_DELAY before training."
+            )
+    return {"protocol": protocol, "backend": backend}
+
+
 def evaluation_paths(task: str) -> dict[str, Path]:
     """Resolve and check both projects before the simulator changes directories."""
     if task not in ("l9", "t2"):
@@ -33,7 +53,7 @@ def evaluation_paths(task: str) -> dict[str, Path]:
 
     project = location("OPENLAMBDA_ROOT", root).resolve()
     default_pm = project.parent / "PartyMimic"
-    if task == "t2" and (project.parent / "partymimic_sparse").is_dir():
+    if (task == "t2" or not default_pm.is_dir()) and (project.parent / "partymimic_sparse").is_dir():
         default_pm = project.parent / "partymimic_sparse"
     pm = location("PARTYMIMIC_ROOT", default_pm).resolve()
     # Never resolve the venv's Python symlink to the base interpreter.
@@ -112,6 +132,15 @@ def _launch(checkpoint: Path, output: Path, device: str, *, task="l9") -> None:
         "--device",
         env.get(f"{task.upper()}_EVAL_DEVICE", device),
     ]
+    state_path = checkpoint / "state.json"
+    if state_path.is_file():
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        if state.get("rtc_max_delay", 0) > 0:
+            # Make the protocol explicit so older simulator checkouts fail loudly.
+            # Both task clients use the same Sparse5 worker/backend selector.
+            options = rtc_eval_options(task, state["rtc_max_delay"])
+            env["L9_ACTION_BACKEND"] = options["backend"]
+            cmd.extend(["--protocol", options["protocol"]])
     with (
         (output / checkpoint.name / "runner.log").open("a", encoding="utf-8") as log,
         subprocess.Popen(
