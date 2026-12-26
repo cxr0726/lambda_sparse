@@ -3,7 +3,8 @@
 
 Communicates with a MuJoCo simulator process over binary length-prefixed stdin/stdout pipes
 so `openlambda/.venv` (PyTorch + Qwen3.5 + FLA) and `PartyMimic/.venv` (MuJoCo + ONNX) stay
-completely isolated with <0.5 ms IPC overhead and zero TCP port conflicts.
+completely isolated without a TCP server. Set L9_ACTION_BACKEND=cudagraph for the
+single-request 10-step CUDA fast path.
 
 Wire protocol (both directions):
   [4-byte big-endian uint32 header_len][UTF-8 JSON header][optional raw payload bytes]
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import struct
 import sys
 import time
@@ -26,6 +28,7 @@ import numpy as np
 import torch
 
 from lambda0.data.normalization import DatasetNormalizer
+from lambda0.inference.sparse5_graph import Sparse5ActionGraph
 from lambda0.models.action_specs import (
     ACTION_SPACE_SPECS,
     MAX_PROPRIO_DIM,
@@ -110,6 +113,9 @@ class _MockPolicy:
 
 class _Lambda0Sparse5Policy:
     """Synchronous non-RTC Lambda0 id=6 (46D dual-path proprio -> 50x53D) inference wrapper."""
+
+    action_graph: Sparse5ActionGraph | None = None
+    last_backend = "eager"
 
     def __init__(
         self,
@@ -236,17 +242,53 @@ class _Lambda0Sparse5Policy:
         )
         # Strictly synchronous non-RTC inference (action_prefix=None)
         with autocast_ctx:
-            pred = self.model.generate_actions(
-                **gen_inputs,
-                steps=int(ode_steps),
-                num_samples=1,
-                generator=generators[0] if n == 1 else generators,
-            )
+            if self.action_graph is not None and self.action_graph.accepts(gen_inputs, ode_steps):
+                pred = self.action_graph.predict(gen_inputs, generators[0], ode_steps)
+                self.last_backend = "cudagraph"
+            else:
+                pred = self.model.generate_actions(
+                    **gen_inputs,
+                    steps=int(ode_steps),
+                    num_samples=1,
+                    generator=generators[0] if n == 1 else generators,
+                )
+                self.last_backend = "eager"
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         pred_norm = pred[:, :, :53].detach().float().cpu().numpy()
         pred_phys = self.normalizer.denormalize_action(pred_norm).astype(np.float32)
         return pred_phys, (time.perf_counter() - t0) * 1000.0
+
+
+def _warmup(policy, backend: str, steps: int) -> str | None:
+    """Finish lazy kernel initialization and graph capture before sending ready."""
+    if policy.device.type != "cuda":
+        return "requires CUDA" if backend == "cudagraph" else None
+    rgb = np.zeros((360, 640, 3), dtype=np.uint8)
+    state = np.zeros(46, dtype=np.float32)
+    state[45] = -1.0
+    task = "put the basket from the ground onto the table, then put the apple on the table into the basket"
+    if backend == "eager" or steps != 10:
+        policy.predict(rgb, state, task, ode_steps=2, seed=0)
+        return None if backend == "eager" else "requires 10 ODE steps"
+
+    # Compare the capture and a replay with a different seed and observation.
+    # Never silently use a numerically different backend for evaluation.
+    def samples():
+        for i in range(2):
+            yield policy.predict(rgb + i, state + i * 0.01, task, ode_steps=steps, seed=i)[0]
+
+    reference = list(samples())
+    try:
+        with torch.cuda.device(policy.device):
+            policy.action_graph = Sparse5ActionGraph(policy.model)
+            for expected, actual in zip(reference, samples(), strict=True):
+                if policy.last_backend != "cudagraph" or not np.array_equal(expected, actual):
+                    raise ValueError("warmup mismatch against eager inference")
+    except (ValueError, RuntimeError) as exc:
+        policy.action_graph = None
+        return str(exc)
+    return None
 
 
 def _predict_packet(policy, header, payload, default_steps):
@@ -281,7 +323,14 @@ def main() -> None:
     parser.add_argument("--ode-steps", type=int, default=10)
     parser.add_argument("--require-fast-linear-attention", action="store_true")
     parser.add_argument("--mock-policy", action="store_true")
+    parser.add_argument(
+        "--action-backend", choices=("eager", "cudagraph"),
+        default=os.environ.get("L9_ACTION_BACKEND", "eager"),
+        help="Opt in to a static CUDA graph for single-observation Sparse5 inference.",
+    )
     args = parser.parse_args()
+    if args.action_backend not in ("eager", "cudagraph"):
+        parser.error("L9_ACTION_BACKEND must be eager or cudagraph")
 
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
@@ -324,18 +373,10 @@ def main() -> None:
             dataset_name=args.dataset_name,
             require_fla=args.require_fast_linear_attention,
         )
-        # Warm up Triton/FLA kernels once before reporting ready so eval latency reflects steady-state.
+        fallback = _warmup(policy, args.action_backend, args.ode_steps)
+        if fallback:
+            print(f"Sparse5 CUDA graph disabled: {fallback}", file=sys.stderr)
         if policy.device.type == "cuda":
-            warm_rgb = np.zeros((360, 640, 3), dtype=np.uint8)
-            warm_p46 = np.zeros(46, dtype=np.float32)
-            warm_p46[45] = -1.0
-            policy.predict(
-                warm_rgb,
-                warm_p46,
-                "put the basket from the ground onto the table, then put the apple on the table into the basket",
-                ode_steps=2,
-                seed=0,
-            )
             torch.cuda.reset_peak_memory_stats(policy.device)
         vram_gb = (
             round(torch.cuda.memory_allocated(policy.device) / (1024**3), 3)
@@ -345,6 +386,8 @@ def main() -> None:
         ready = {
             "status": "ready",
             "mock": False,
+            "action_backend": "cudagraph" if policy.action_graph is not None else "eager",
+            "action_backend_fallback": fallback,
             "model": str(args.model.resolve()),
             "stats": str(args.stats.resolve()),
             "fla_fast_path": policy.fla_fast_path,
@@ -385,6 +428,7 @@ def main() -> None:
                 {
                     "status": "ok",
                     "infer_ms": round(infer_ms, 2),
+                    "action_backend": getattr(policy, "last_backend", "mock"),
                     "vram_gb": vram_gb,
                     "shape": list(actions.shape),
                 },
