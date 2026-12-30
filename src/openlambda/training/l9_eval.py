@@ -35,9 +35,9 @@ def rtc_eval_options(task: str, maximum: int) -> dict[str, str]:
     return {"protocol": protocol, "backend": backend}
 
 
-def evaluation_paths(task: str) -> dict[str, Path]:
+def evaluation_paths(task: str, *, data_root=None) -> dict[str, Path]:
     """Resolve and check both projects before the simulator changes directories."""
-    if task not in ("l9", "t2"):
+    if task not in ("l9", "t2", "pick_hold"):
         raise ValueError(f"Unknown checkpoint evaluation task {task!r}")
     env = os.environ
     prefix = task.upper()
@@ -53,12 +53,12 @@ def evaluation_paths(task: str) -> dict[str, Path]:
 
     project = location("OPENLAMBDA_ROOT", root).resolve()
     default_pm = project.parent / "PartyMimic"
-    if (task == "t2" or not default_pm.is_dir()) and (project.parent / "partymimic_sparse").is_dir():
+    if (task != "l9" or not default_pm.is_dir()) and (project.parent / "partymimic_sparse").is_dir():
         default_pm = project.parent / "partymimic_sparse"
     pm = location("PARTYMIMIC_ROOT", default_pm).resolve()
     # Never resolve the venv's Python symlink to the base interpreter.
     python = location("PARTYMIMIC_PYTHON", pm / ".venv/bin/python").absolute()
-    script = "eval_t2_vla.py" if task == "t2" else "eval_l9_checkpoint.py"
+    script = "eval_l9_checkpoint.py" if task == "l9" else f"eval_{task}_vla.py"
     paths = {
         "openlambda_root": project,
         "partymimic_root": pm,
@@ -66,35 +66,38 @@ def evaluation_paths(task: str) -> dict[str, Path]:
         "script": pm / "tools/eval" / script,
         "worker": project / "scripts/sparse5_eval_worker.py",
     }
-    if task == "t2":
+    if task in ("t2", "pick_hold"):
         paths["runtime_root"] = location("RUNTIME_ROOT", pm).resolve()
+        paths["openlambda_python"] = location("OPENLAMBDA_PYTHON", sys.executable).absolute()
+    if task == "t2":
         paths["manifest"] = Path(
             env.get("T2_MANIFEST", pm / "manifests/huscale_t2_eval.json")
         ).expanduser().resolve()
-        paths["openlambda_python"] = Path(
-            env.get("T2_OPENLAMBDA_PYTHON", sys.executable)
-        ).expanduser().absolute()
+    if task == "pick_hold":
+        # The trainer's data root wins over inherited launcher settings.
+        paths["data_root"] = Path(
+            data_root or location("DATA_ROOT", project / "data/pick_and_hold_480")
+        ).expanduser().resolve()
+        paths["eval_root"] = paths["data_root"] / "pick_hold_480/meta/eval"
+        if not paths["eval_root"].is_dir():
+            raise FileNotFoundError(f"Missing Pick-and-Hold evaluation prefixes: {paths['eval_root']}")
     for key, path in paths.items():
         if not key.endswith("_root") and not path.is_file():
             raise FileNotFoundError(f"Missing {prefix} eval dependency: {path}")
     return paths
 
 
-def _launch(checkpoint: Path, output: Path, device: str, *, task="l9") -> None:
+def _launch(checkpoint: Path, output: Path, device: str, *, task="l9", data_root=None) -> None:
     env = os.environ.copy()
-    paths = evaluation_paths(task)
+    paths = evaluation_paths(task, data_root=data_root)
     project, pm = paths["openlambda_root"], paths["partymimic_root"]
     python, script = paths["partymimic_python"], paths["script"]
     if task == "l9" and env.get("L9_RUNTIME_ROOT"):
         env["L9_RUNTIME_ROOT"] = str(Path(env["L9_RUNTIME_ROOT"]).expanduser().resolve())
-    if task == "t2":
-        env.update(
-            T2_MANIFEST=str(paths["manifest"]),
-            T2_OPENLAMBDA_ROOT=str(project),
-            T2_PARTYMIMIC_ROOT=str(pm),
-            T2_RUNTIME_ROOT=str(paths["runtime_root"]),
-            T2_OPENLAMBDA_PYTHON=str(paths["openlambda_python"]),
-        )
+    if task in ("t2", "pick_hold"):
+        for key in ("openlambda_root", "partymimic_root", "runtime_root", "openlambda_python",
+                    "manifest" if task == "t2" else "data_root"):
+            env[f"{task.upper()}_{key.upper()}"] = str(paths[key])
     # Preserve CUDA_VISIBLE_DEVICES but never let either child join the training group.
     for key in list(env):
         if key in {
@@ -133,7 +136,9 @@ def _launch(checkpoint: Path, output: Path, device: str, *, task="l9") -> None:
         env.get(f"{task.upper()}_EVAL_DEVICE", device),
     ]
     state_path = checkpoint / "state.json"
-    if state_path.is_file():
+    if task == "pick_hold":
+        cmd.extend(["--data-root", str(paths["data_root"]), "--protocol", "strict25"])
+    elif state_path.is_file():
         state = json.loads(state_path.read_text(encoding="utf-8"))
         if state.get("rtc_max_delay", 0) > 0:
             # Make the protocol explicit so older simulator checkouts fail loudly.
@@ -161,7 +166,7 @@ def _launch(checkpoint: Path, output: Path, device: str, *, task="l9") -> None:
 
 
 def evaluate_saved_checkpoint(
-    accelerator, checkpoint: Path, output_dir: Path, logger, *, task="l9"
+    accelerator, checkpoint: Path, output_dir: Path, logger, *, task="l9", data_root=None
 ) -> None:
     """Block all training ranks. Infrastructure errors leave a retryable checkpoint."""
     label = "L-9" if task == "l9" else task.upper()
@@ -178,7 +183,7 @@ def evaluate_saved_checkpoint(
         )
         if accelerator.device.type == "cuda":
             torch.cuda.empty_cache()
-        _launch(checkpoint, output, str(accelerator.device), task=task)
+        _launch(checkpoint, output, str(accelerator.device), task=task, data_root=data_root)
         summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
         logger.info("%s %s complete: %s", label, checkpoint.name, summary)
     except Exception as exc:

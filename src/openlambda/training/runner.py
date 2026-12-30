@@ -9,12 +9,13 @@ from pathlib import Path
 from ..runtime.paths import model_reference, resolve_path
 from .sparse5 import (
     configure_sparse5_training,
+    validate_pick_hold_bundle,
     validate_sparse5_settings,
     validate_sparse5_warm_start,
 )
 
 
-CHECKPOINT_EVAL_FLAGS = ("l9_checkpoint_eval", "t2_checkpoint_eval")
+CHECKPOINT_EVAL_FLAGS = ("l9_checkpoint_eval", "t2_checkpoint_eval", "pick_hold_checkpoint_eval")
 
 
 def batch_layout(global_batch, micro_batch, world_size):
@@ -175,8 +176,10 @@ def validate_settings(settings):
                 "fp32_trainable_params"):
         if key in settings and not isinstance(settings[key], bool):
             raise ValueError(f"training.{key} must be a JSON boolean.")
-    if all(settings.get(key) for key in CHECKPOINT_EVAL_FLAGS):
-        raise ValueError("Select only one of l9_checkpoint_eval and t2_checkpoint_eval.")
+    if sum(bool(settings.get(key)) for key in CHECKPOINT_EVAL_FLAGS) > 1:
+        raise ValueError(f"Select only one of {', '.join(CHECKPOINT_EVAL_FLAGS)}.")
+    if settings.get("pick_hold_checkpoint_eval") and settings.get("rtc_max_delay", 0):
+        raise ValueError("The Pick-and-Hold strict25 checkpoint evaluation requires rtc=false.")
     betas = settings["betas"]
     if not isinstance(betas, list) or len(betas) != 2 or any(isinstance(v, bool) or not isinstance(v, (float,int)) or not 0 <= v < 1 for v in betas):
         raise ValueError("training.betas must contain two numbers in [0,1).")
@@ -263,6 +266,7 @@ def resolve_experiment(cli):
     rtc = option("rtc", True)
     if not isinstance(rtc, bool):
         raise ValueError("rtc must be a JSON boolean.")
+    pick_hold_recipe = settings.get("pick_hold_checkpoint_eval", False)
     for key in CHECKPOINT_EVAL_FLAGS:
         if getattr(cli, key, None) is not None:
             settings[key] = getattr(cli, key)
@@ -346,6 +350,8 @@ def resolve_experiment(cli):
         sampling = manifest.get("sampling") or {"strategy": "frame_uniform"}
     from ..data.bundle import verify_bundle
     verify_bundle(data, data_root, sampling)
+    if pick_hold_recipe or settings.get("pick_hold_checkpoint_eval"):
+        validate_pick_hold_bundle(data, manifest)
     if initialization == "posttrain" and settings.get("trainable_action_space_ids") == [6]:
         validate_sparse5_warm_start(model_path, model_config, data, settings)
     validation = bool(list((data / "validation").glob("*.json")))
@@ -375,6 +381,8 @@ def main(argv=None):
                         help="Run the selected PartyMimic L-9 panel synchronously after each save.")
     parser.add_argument("--t2-checkpoint-eval", action=argparse.BooleanOptionalAction, default=None,
                         help="Run the PartyMimic T2 bottle-transfer panel after each save and on resume.")
+    parser.add_argument("--pick-hold-checkpoint-eval", action=argparse.BooleanOptionalAction, default=None,
+                        help="Run the PartyMimic Pick-and-Hold validation panel after each save and on resume.")
     parser.add_argument("--rtc", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--prediction-type", choices=("x0", "velocity"))
     parser.add_argument("--initialization", choices=("vlm", "midtrain", "posttrain", "auto"))
@@ -383,13 +391,13 @@ def main(argv=None):
     resolved = resolve_experiment(cli)
     if cli.check_only:
         settings = resolved["training"]
-        if settings.get("t2_checkpoint_eval") or (
+        if settings.get("pick_hold_checkpoint_eval") or settings.get("t2_checkpoint_eval") or (
             settings.get("l9_checkpoint_eval") and settings.get("rtc_max_delay", 0)
         ):
             from .l9_eval import evaluation_paths, rtc_eval_options
-            task = "t2" if settings.get("t2_checkpoint_eval") else "l9"
+            task = next(k.removesuffix("_checkpoint_eval") for k in CHECKPOINT_EVAL_FLAGS if settings.get(k))
             resolved[f"{task}_checkpoint_eval_paths"] = {
-                key: str(path) for key, path in evaluation_paths(task).items()
+                key: str(path) for key, path in evaluation_paths(task, data_root=settings["data_root"]).items()
             }
             if settings.get("rtc_max_delay", 0):
                 resolved["rtc_checkpoint_eval"] = rtc_eval_options(task, settings["rtc_max_delay"])

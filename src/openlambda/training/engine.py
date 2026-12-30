@@ -26,7 +26,7 @@ from packaging.version import Version
 from lambda0.data import create_dataloader
 from lambda0.training.l9_eval import EVAL_TIMEOUT, evaluate_saved_checkpoint
 from lambda0.training.lora import check_adapter_gradients, install_vlm_lora, merged_state_dict
-from lambda0.training.sparse5 import configure_sparse5_training, validate_t2_resume
+from lambda0.training.sparse5 import configure_sparse5_training, validate_sparse5_resume
 from lambda0.models import ACTION_CHUNK_SIZE, Lambda0, Lambda0Processor
 from lambda0.models.state_conditioning import (
     DEFAULT_STATE_DISCRETE_BINS,
@@ -1007,7 +1007,7 @@ def load_training_checkpoint(
     checkpoint: Path,
     args,
 ) -> int:
-    validate_t2_resume(getattr(args, "release_data_manifest", None), checkpoint)
+    validate_sparse5_resume(getattr(args, "release_data_manifest", None), checkpoint)
     with (checkpoint / "state.json").open(encoding="utf-8") as file:
         state = json.load(file)
     expected = {
@@ -1317,6 +1317,8 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
         checkpoint_task = "l9"
     elif getattr(args, "t2_checkpoint_eval", False):
         checkpoint_task = "t2"
+    elif getattr(args, "pick_hold_checkpoint_eval", False):
+        checkpoint_task = "pick_hold"
     handlers = [ddp_kwargs]
     if checkpoint_task:
         handlers.append(InitProcessGroupKwargs(timeout=timedelta(seconds=EVAL_TIMEOUT + 600)))
@@ -1444,7 +1446,9 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
         )
         if checkpoint_task:
             # Incomplete evaluations resume at the first missing episode.
-            evaluate_saved_checkpoint(accelerator, resume_checkpoint, output_dir, logger, task=checkpoint_task)
+            evaluate_saved_checkpoint(
+                accelerator, resume_checkpoint, output_dir, logger, task=checkpoint_task, data_root=args.data_root,
+            )
         if (
             validation_dataloaders
             and global_step < args.iters
@@ -1880,7 +1884,9 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
             )
             if checkpoint_task:
                 start_eval = time.time()
-                evaluate_saved_checkpoint(accelerator, checkpoint, output_dir, logger, task=checkpoint_task)
+                evaluate_saved_checkpoint(
+                    accelerator, checkpoint, output_dir, logger, task=checkpoint_task, data_root=args.data_root,
+                )
                 last_log_time += time.time() - start_eval
         should_validate = bool(validation_dataloaders) and (
             global_step == args.iters

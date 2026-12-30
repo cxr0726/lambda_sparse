@@ -13,21 +13,70 @@ from ..models.action_specs import (
 from ..runtime.paths import resolve_path
 
 
-def validate_t2_resume(manifest, checkpoint):
-    """T2 v1 runs can have identical sampler lists and different action/state units."""
+PICK_HOLD_DATASET = "pick_and_hold_sparse5"
+PICK_HOLD_GROUP = "pick_hold_480_t2_v1_l9_v2_p0_p1a"
+
+
+def validate_pick_hold_bundle(bundle, manifest):
+    """Do not silently train the local policy on the original pick-only scales."""
+    from ..data.normalization import DatasetNormalizer
+
+    entries = manifest["datasets"]
+    if set(entries) != {PICK_HOLD_DATASET}:
+        raise ValueError("Pick-and-Hold requires only the pick_and_hold_sparse5 dataset.")
+    entry = entries[PICK_HOLD_DATASET]
+    stats_path = bundle / "stats" / f"{PICK_HOLD_DATASET}.json"
+    stats = json.loads(stats_path.read_text())
+    training = stats.get("training_episodes", {})
+    calibration = stats.get("calibration", {})
+    representatives = calibration.get("pick_representative_episodes", [])
+    if not (
+        entry.get("normalization_group") == stats.get("normalization_group") == PICK_HOLD_GROUP
+        and len(entry["train"]) == 1368
+        and len(entry["validation"]) == 72
+        and training.get(PICK_HOLD_DATASET) == entry["train"]
+        and sorted(training.get("huscale_t2_sparse5", [])) == sorted(set(range(120)) - {41, 95})
+        and sorted(training.get("humano_l9_ep2_sparse5_v2_p0_100", [])) == sorted(set(range(100)) - {71})
+        and sorted(training.get("humano_l9_ep2_sparse5_v2_p1a_100", [])) == list(range(98))
+        and calibration.get("transform") == "pooled"
+        and calibration.get("pick_start_offset_from_walk_ticks") == 20
+        and len(representatives) == len(set(representatives)) == 456
+        and set(representatives).issubset(entry["train"])
+    ):
+        raise ValueError("Expected pooled Pick-and-Hold, T2 and L9 training statistics.")
+    for split in ("train", "validation"):
+        path = bundle / split / f"{PICK_HOLD_DATASET}.json"
+        meta = json.loads(path.read_text())
+        if resolve_path(meta["normalization_path"], path.parent) != stats_path.resolve():
+            raise ValueError(f"Unexpected Pick-and-Hold {split} normalization path.")
+    norm = DatasetNormalizer(
+        stats_path, PICK_HOLD_DATASET, expected_action_space=ROBOT_PARTYMIMIC_SPARSE5.name,
+        expected_coordinate_contract="sparse5_chunk_xy_quotient_v1",
+        expected_normalization_contract="quantile_q01_q99_v1", action_dim=53, proprio_dim=46,
+    )
+    if norm.action_scale[51] <= 1e-6 or min(norm.proprio_scale[22:29]) <= 1e-6:
+        raise ValueError("Degenerate left hand scale in Pick-and-Hold normalization.")
+
+
+def validate_sparse5_resume(manifest, checkpoint):
+    """T2 and Pick-and-Hold runs may share sampler lists but differ in physical units."""
     if not manifest:
         return
-    relative = "stats/huscale_t2_sparse5.json"
-    active = resolve_path(manifest).parent / relative
-    saved = checkpoint / "data_bundle" / relative
-    if not (active.is_file() or saved.is_file()):
-        return
-    if (
-        not active.is_file()
-        or not saved.is_file()
-        or json.loads(active.read_text()) != json.loads(saved.read_text())
-    ):
-        raise ValueError("T2 resume normalization changed. Use a separate output for a new fit.")
+    for dataset, label in (("huscale_t2_sparse5", "T2"), (PICK_HOLD_DATASET, "Pick-and-Hold")):
+        relative = f"stats/{dataset}.json"
+        active = resolve_path(manifest).parent / relative
+        saved = checkpoint / "data_bundle" / relative
+        if not (active.is_file() or saved.is_file()):
+            continue
+        if (
+            not active.is_file()
+            or not saved.is_file()
+            or json.loads(active.read_text()) != json.loads(saved.read_text())
+        ):
+            raise ValueError(f"{label} resume normalization changed. Use a separate output for a new fit.")
+
+
+validate_t2_resume = validate_sparse5_resume  # Existing T2 preflight clients.
 
 
 def validate_sparse5_warm_start(model_path, model_config, bundle, settings):
