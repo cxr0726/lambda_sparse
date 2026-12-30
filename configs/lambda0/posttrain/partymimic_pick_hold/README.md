@@ -6,7 +6,7 @@
 
 服务器默认使用同级的 `$HOME/Workspace/lambda_sparse` 和 `$HOME/Workspace/partymimic_sparse`。分别使用 OpenLambda 的 `dev` 和 PartyMimic 的 `remote_deploy` 代码，各自保留独立的 `.venv`。OpenLambda 需要可编辑安装的 `lambda0`、快速线性注意力、TensorBoard 和仓库根目录下的 `lambda0-midtrain-100k/`。PartyMimic 需要评估用的物体、机器人、Sparse5 ONNX 控制器及 YAML、MuJoCo、Node.js、Chrome 或 Chromium。三维渲染依赖由 PartyMimic 的 `tools/pick_hold_render/package-lock.json` 固定。
 
-解压后需要下面的目录层级。训练与验证均只采样 `pick_and_hold_sparse5`，服务器无需另备 L9 和 T2 的训练集。
+代码通过 Git 更新。单独上传训练数据，保留下列目录层级。训练与验证均只采样 `pick_and_hold_sparse5`，服务器无需另备 L9 和 T2 的训练集。
 
 ```text
 lambda_sparse/data/pick_and_hold_480/
@@ -28,7 +28,7 @@ lambda_sparse/data/pick_and_hold_480/
 
 ## 服务器检查
 
-若使用带浏览器依赖的离线部署包，评估入口会从 PartyMimic 的 `tools/deploy/pick_hold_480/runtime` 读取 Node.js 与 Chrome。直接运行以下检查。
+服务器从原有 PartyMimic 的 `remote_deploy` 分支拉取评测代码。参照该仓库的 `docs/pick_hold_server.md` 将物体资产解压到 PartyMimic 根目录，运行 `sha256sum --quiet -c manifests/pick_hold_assets.sha256` 核对所需的 39 项资产。使用可选的离线渲染依赖包时，评测入口会自动从 PartyMimic 的 `tools/deploy/pick_hold_480/runtime` 读取 Node.js 与 Chrome。完成后执行以下命令。
 
 ```bash
 cd "$HOME/Workspace/lambda_sparse"
