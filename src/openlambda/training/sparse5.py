@@ -14,11 +14,38 @@ from ..runtime.paths import resolve_path
 
 
 PICK_HOLD_DATASET = "pick_and_hold_sparse5"
-PICK_HOLD_GROUP = "pick_hold_480_t2_v1_l9_v2_p0_p1a"
+PICK_HOLD_GROUP = "pick_hold_480_reset0_t2_v1_l9_v2_p0_p1a"
+
+
+def _validate_pick_hold_ankles(action, policy):
+    """The normalizer uses q01 and scale, so widening must also move q01."""
+    import numpy as np
+
+    indices = [40, 41, 49, 50]
+    factors = [1, 1, 4, 1]
+    if not (
+        policy.get("indices") == indices and policy.get("factors") == factors
+        and policy.get("target_max_abs") == 2.5
+    ):
+        raise ValueError("Expected Pick-and-Hold ankle scaling only on action index 49 (4x).")
+    keys = ("q01", "q99", "location", "scale")
+    base = np.asarray([policy.get("raw", {}).get(key, []) for key in keys], dtype=float)
+    current = np.asarray([action[key] for key in keys], dtype=float)
+    if base.shape != (4, 4) or current.shape != (4, 53) or not np.isfinite(base).all():
+        raise ValueError("Invalid Pick-and-Hold ankle calibration shape or value.")
+    low, high, center, scale = base
+    delta = (np.asarray(factors) - 1) * scale
+    expected = np.stack((low - delta, high + delta, center, scale * factors))
+    if not (
+        np.allclose(center, low + scale, rtol=1e-10, atol=1e-12)
+        and np.allclose(scale, (high - low + 1e-6) / 2, rtol=1e-10, atol=1e-12)
+        and np.allclose(current[:, indices], expected, rtol=1e-10, atol=1e-12)
+    ):
+        raise ValueError("Inconsistent Pick-and-Hold ankle scales, quantiles or centers.")
 
 
 def validate_pick_hold_bundle(bundle, manifest):
-    """Do not silently train the local policy on the original pick-only scales."""
+    """Require full trajectories and pooled scales fitted on the same training starts."""
     from ..data.normalization import DatasetNormalizer
 
     entries = manifest["datasets"]
@@ -29,6 +56,7 @@ def validate_pick_hold_bundle(bundle, manifest):
     stats = json.loads(stats_path.read_text())
     training = stats.get("training_episodes", {})
     calibration = stats.get("calibration", {})
+    ankles = calibration.get("ankle_scale_policy", {})
     representatives = calibration.get("pick_representative_episodes", [])
     if not (
         entry.get("normalization_group") == stats.get("normalization_group") == PICK_HOLD_GROUP
@@ -39,16 +67,28 @@ def validate_pick_hold_bundle(bundle, manifest):
         and sorted(training.get("humano_l9_ep2_sparse5_v2_p0_100", [])) == sorted(set(range(100)) - {71})
         and sorted(training.get("humano_l9_ep2_sparse5_v2_p1a_100", [])) == list(range(98))
         and calibration.get("transform") == "pooled"
-        and calibration.get("pick_start_offset_from_walk_ticks") == 20
+        and calibration.get("pick_training_start") == 0
+        and "pick_start_offset_from_walk_ticks" not in calibration
+        and calibration.get("pooled_rows") == {"proprio": 455893, "action": 21936815}
         and len(representatives) == len(set(representatives)) == 456
         and set(representatives).issubset(entry["train"])
     ):
         raise ValueError("Expected pooled Pick-and-Hold, T2 and L9 training statistics.")
+    _validate_pick_hold_ankles(stats["action"], ankles)
     for split in ("train", "validation"):
         path = bundle / split / f"{PICK_HOLD_DATASET}.json"
         meta = json.loads(path.read_text())
         if resolve_path(meta["normalization_path"], path.parent) != stats_path.resolve():
             raise ValueError(f"Unexpected Pick-and-Hold {split} normalization path.")
+        for row in meta["datalist"]:
+            stop = row["ready"] + 50
+            if not (
+                row.get("training_start") == 0
+                and row.get("training_length") == stop
+                and row.get("repair_spans") == [[0, stop]]
+                and row.get("valid_sample_indices") == list(range(stop - 4))
+            ):
+                raise ValueError("Pick-and-Hold must supervise from reset through ready + 50.")
     norm = DatasetNormalizer(
         stats_path, PICK_HOLD_DATASET, expected_action_space=ROBOT_PARTYMIMIC_SPARSE5.name,
         expected_coordinate_contract="sparse5_chunk_xy_quotient_v1",

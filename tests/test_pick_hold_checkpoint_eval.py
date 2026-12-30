@@ -9,16 +9,41 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from lambda0.data.domain_handler.sparse5 import sparse5_timestep_distribution
+from lambda0.data.normalization import DatasetNormalizer
 from lambda0.training import l9_eval, runner
-from lambda0.training.sparse5 import PICK_HOLD_DATASET, PICK_HOLD_GROUP, validate_sparse5_resume
+from lambda0.training.sparse5 import (
+    PICK_HOLD_DATASET,
+    PICK_HOLD_GROUP,
+    _validate_pick_hold_ankles,
+    validate_sparse5_resume,
+)
+from scripts.pick_hold.check_data import check_masks
 
 
 ROOT = Path(__file__).resolve().parents[1]
 RECIPES = ROOT / "configs/lambda0/posttrain"
 PRESET = RECIPES / "partymimic_pick_hold/sparse5_midtrain100k_lora_r32.train.json"
+
+
+def sample_stats():
+    stats = json.loads((RECIPES / "partymimic_t2/t2_v1_l9norm.stats.json").read_text())
+    indices = [40, 41, 49, 50]
+    action = stats["action"]
+    raw = {key: [action[key][i] for i in indices] for key in ("q01", "q99", "location", "scale")}
+    policy = {"indices": indices, "target_max_abs": 2.5, "factors": [1, 1, 4, 1], "raw": raw}
+    action["q01"][49] -= 3 * action["scale"][49]
+    action["q99"][49] += 3 * action["scale"][49]
+    action["scale"][49] *= 4
+    return stats, policy
 
 
 class PickHoldEvalTest(unittest.TestCase):
@@ -31,8 +56,9 @@ class PickHoldEvalTest(unittest.TestCase):
         self.script.parent.mkdir(parents=True)
         self.script.touch()
         self.data = self.root / "data/pick_and_hold_480"
-        self.eval_root = self.data / "pick_hold_480/meta/eval"
-        self.eval_root.mkdir(parents=True)
+        self.manifest = self.pm / "manifests/pick_hold_eval.json"
+        self.manifest.parent.mkdir()
+        self.manifest.write_text("{}")
         self.ckpt = self.root / "out/ckpt-5000"
         self.ckpt.mkdir(parents=True)
         env = patch.dict(
@@ -67,12 +93,14 @@ assert not {"WORLD_SIZE", "RANK", "ACCELERATE_MIXED_PRECISION"} & os.environ.key
 assert opts["--protocol"] == "strict25" and opts["--device"] == "cuda:0"
 assert opts["--openlambda-root"] == os.environ["PICK_HOLD_OPENLAMBDA_ROOT"]
 assert opts["--data-root"] == os.environ["PICK_HOLD_DATA_ROOT"]
-assert Path(opts["--data-root"], "pick_hold_480/meta/eval").is_dir()
+assert opts["--max-steps"] == "650"
+assert Path("manifests/pick_hold_eval.json").is_file()
+assert not Path(opts["--data-root"], "pick_hold_480/meta/eval").exists()
 checkpoint = Path(opts["--model"])
 assert checkpoint.is_dir()
 summary = Path(opts["--output"], checkpoint.name, "summary.json")
 print("resume" if summary.exists() else "save")
-summary.write_text(json.dumps({"groups":{"val":{"count":24}}}))
+summary.write_text(json.dumps({"groups":{"val":{"count":50}}}))
 """)
         accelerator = Mock(is_main_process=True, device=Mock(type="cpu"))
         logger = Mock(spec=logging.Logger)
@@ -95,7 +123,8 @@ options = dict(zip(sys.argv[1::2], sys.argv[2::2], strict=True))
 assert options["--protocol"] == "strict25"
 assert options["--device"] == "cuda:0"
 assert options["--data-root"] == os.environ["PICK_HOLD_DATA_ROOT"]
-assert Path(options["--data-root"], "pick_hold_480/meta/eval").is_dir()
+assert options["--max-steps"] == "650"
+assert Path("manifests/pick_hold_eval.json").is_file()
 assert Path(options["--output"]) == Path(options["--model"]).parent / "vla_eval"
 assert Path(options["--openlambda-root"], "scripts/sparse5_eval_worker.py").is_file()
 assert Path.cwd() == Path(os.environ["PICK_HOLD_PARTYMIMIC_ROOT"])
@@ -108,11 +137,86 @@ assert Path.cwd() == Path(os.environ["PICK_HOLD_PARTYMIMIC_ROOT"])
             check=True,
         )
 
+    def test_real_sampler_and_parquet_masks_include_walking(self):
+        n, stop = 240, 210
+        meta = {
+            "root_path": str(self.root),
+            "data_path": "test.parquet",
+            "sparse5_sampling": {"grip_weight": 1.0, "idle_weight": 1.0},
+        }
+        item = {
+            "episode_index": 0, "case": "walk", "length": n, "walk_ticks": 100,
+            "ready": stop - 50, "training_start": 0, "training_length": stop,
+            "valid_sample_indices": list(range(stop - 4)), "repair_spans": [[0, stop]],
+        }
+        parquet = self.root / "test.parquet"
+        cmd = np.zeros((n, 42), np.float32)
+        cmd[:100, 0] = np.linspace(0, 0.30, 100)
+        hand = np.zeros((n, 2), np.float32)
+        hand[135:, 1] = 1
+        masks = np.zeros((n, 50), bool)
+        for tick in range(stop - 4):
+            masks[tick, :min(50, stop - tick)] = True
+
+        def write():
+            pq.write_table(pa.table({
+                "cmd.ref_kp_pose_w": pa.FixedSizeListArray.from_arrays(cmd.ravel(), 42),
+                "cmd.hand_action": pa.FixedSizeListArray.from_arrays(hand.ravel(), 2),
+                "meta.valid_mask": pa.FixedSizeListArray.from_arrays(masks.ravel(), 50),
+            }), parquet)
+
+        write()
+        starts, probability = sparse5_timestep_distribution(meta, item)
+        self.assertEqual((starts[0], starts[-1]), (0, stop - 5))
+        self.assertAlmostEqual(probability[:100].sum(), 100 / (stop - 4))
+        check_masks(parquet, item, starts, probability.cumsum())
+        masks[:120] = False
+        write()
+        with self.assertRaisesRegex(ValueError, "Parquet target mask"):
+            check_masks(parquet, item, starts, probability.cumsum())
+
+    def test_ankle_calibration_verifies_values_and_channel_ids(self):
+        stats, policy = sample_stats()
+        raw = policy["raw"]
+        action = stats["action"]
+        _validate_pick_hold_ankles(action, policy)
+        path = self.root / "stats.json"
+        path.write_text(json.dumps(stats))
+        before = DatasetNormalizer(RECIPES / "partymimic_t2/t2_v1_l9norm.stats.json")
+        after = DatasetNormalizer(path)
+        commands = before.action_location + before.action_scale
+        normalized = after.normalize_action(commands)
+        expected = np.ones(53)
+        expected[49] = 0.25
+        np.testing.assert_allclose(normalized, expected, atol=2e-5)
+        np.testing.assert_allclose(after.denormalize_action(normalized), commands, atol=1e-6)
+        for key, values in raw.items():
+            with self.subTest(stale_parameter=key):
+                wrong = deepcopy(action)
+                wrong[key][49] = values[2] if key != "location" else values[2] + .001
+                with self.assertRaisesRegex(ValueError, "ankle"):
+                    _validate_pick_hold_ankles(wrong, policy)
+        for wrong in ({"factors": [1, 1, 1, 1]}, {"factors": [1, 4, 1, 1]},
+                      {"indices": [40, 41, 48, 50]}, {"target_max_abs": 3.0}):
+            with self.assertRaisesRegex(ValueError, "ankle"):
+                _validate_pick_hold_ankles(action, {**policy, **wrong})
+        for target in (None, 40, 41, 50):
+            wrong = deepcopy(action)
+            for key, values in raw.items():
+                wrong[key][49] = values[2]
+            if target is not None:
+                wrong["q01"][target] -= 3 * wrong["scale"][target]
+                wrong["q99"][target] += 3 * wrong["scale"][target]
+                wrong["scale"][target] *= 4
+            with self.assertRaisesRegex(ValueError, "ankle"):
+                _validate_pick_hold_ankles(wrong, policy)
+
     def test_recipe_preflight_and_normalization_guards(self):
         cfg = json.loads(PRESET.read_text())
         settings = cfg["training"]
         self.assertEqual((settings["iters"], settings["save_interval"]), (30000, 5000))
         self.assertEqual(settings["vlm_lora"]["rank"], 32)
+        self.assertIn("reset0", cfg["output"])
         self.assertFalse(cfg["rtc"])
         model = self.root / "model"
         model.mkdir()
@@ -122,9 +226,11 @@ assert Path.cwd() == Path(os.environ["PICK_HOLD_PARTYMIMIC_ROOT"])
         train = list(range(1368))
         entry = {"normalization_group": PICK_HOLD_GROUP, "train": train, "validation": list(range(1368, 1440))}
         name = PICK_HOLD_DATASET
-        stats = json.loads((RECIPES / "partymimic_t2/t2_v1_l9norm.stats.json").read_text())
+        stats, policy = sample_stats()
         stats.update(dataset_name=name, normalization_group=PICK_HOLD_GROUP, calibration={
-            "transform": "pooled", "pick_start_offset_from_walk_ticks": 20,
+            "transform": "pooled", "pick_training_start": 0,
+            "ankle_scale_policy": policy,
+            "pooled_rows": {"proprio": 455893, "action": 21936815},
             "pick_representative_episodes": train[::3],
         })
         stats["training_episodes"][name] = train
@@ -132,6 +238,8 @@ assert Path.cwd() == Path(os.environ["PICK_HOLD_PARTYMIMIC_ROOT"])
             (bundle / split).mkdir(parents=True)
             (bundle / split / f"{name}.json").write_text(json.dumps({
                 "normalization_path": f"../stats/{name}.json",
+                "datalist": [{"ready": 200, "training_start": 0, "training_length": 250,
+                              "repair_spans": [[0, 250]], "valid_sample_indices": list(range(246))}],
             }))
         manifest = bundle / "manifest.json"
         manifest.write_text(json.dumps({"datasets": {name: entry}}))
@@ -151,6 +259,7 @@ assert Path.cwd() == Path(os.environ["PICK_HOLD_PARTYMIMIC_ROOT"])
 
         resolved = check()
         self.assertEqual(resolved["pick_hold_checkpoint_eval_paths"]["data_root"], str(self.data))
+        self.assertEqual(resolved["pick_hold_checkpoint_eval_paths"]["manifest"], str(self.manifest))
         self.assertTrue(resolved["training"]["pick_hold_checkpoint_eval"])
         self.assertEqual(resolved["training"]["gradient_accumulation_steps"], 4)
         for task in ("l9", "t2"):
@@ -158,11 +267,29 @@ assert Path.cwd() == Path(os.environ["PICK_HOLD_PARTYMIMIC_ROOT"])
                 check(f"--{task}-checkpoint-eval")
         with self.assertRaisesRegex(ValueError, "rtc=false"):
             check("--rtc")
-        self.eval_root.rmdir()
-        with self.assertRaisesRegex(FileNotFoundError, "prefixes"):
+        self.manifest.unlink()
+        with self.assertRaisesRegex(FileNotFoundError, "pick_hold_eval.json"):
             check()
         self.assertFalse(check("--no-pick-hold-checkpoint-eval")["training"]["pick_hold_checkpoint_eval"])
         validate_sparse5_resume(manifest, self.ckpt)
+        for key, value in (
+            ("pick_training_start", 20),
+            ("pick_start_offset_from_walk_ticks", 20),
+            ("pooled_rows", {"proprio": 411849, "action": 19734615}),
+        ):
+            bad = {**stats, "calibration": {**stats["calibration"], key: value}}
+            active.write_text(json.dumps(bad))
+            with self.assertRaisesRegex(ValueError, "pooled"):
+                check("--no-pick-hold-checkpoint-eval")
+        active.write_text(json.dumps(stats))
+        validation = bundle / "validation" / f"{name}.json"
+        original_meta = validation.read_text()
+        bad = json.loads(original_meta)
+        bad["datalist"][0]["training_start"] = 20
+        validation.write_text(json.dumps(bad))
+        with self.assertRaisesRegex(ValueError, "from reset"):
+            check("--no-pick-hold-checkpoint-eval")
+        validation.write_text(original_meta)
         scale = stats["action"]["scale"]
         original = scale[51]
         scale[51] = 5e-7

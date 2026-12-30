@@ -78,9 +78,7 @@ def evaluation_paths(task: str, *, data_root=None) -> dict[str, Path]:
         paths["data_root"] = Path(
             data_root or location("DATA_ROOT", project / "data/pick_and_hold_480")
         ).expanduser().resolve()
-        paths["eval_root"] = paths["data_root"] / "pick_hold_480/meta/eval"
-        if not paths["eval_root"].is_dir():
-            raise FileNotFoundError(f"Missing Pick-and-Hold evaluation prefixes: {paths['eval_root']}")
+        paths["manifest"] = pm / "manifests/pick_hold_eval.json"
     for key, path in paths.items():
         if not key.endswith("_root") and not path.is_file():
             raise FileNotFoundError(f"Missing {prefix} eval dependency: {path}")
@@ -137,7 +135,7 @@ def _launch(checkpoint: Path, output: Path, device: str, *, task="l9", data_root
     ]
     state_path = checkpoint / "state.json"
     if task == "pick_hold":
-        cmd.extend(["--data-root", str(paths["data_root"]), "--protocol", "strict25"])
+        cmd.extend(["--data-root", str(paths["data_root"]), "--protocol", "strict25", "--max-steps", "650"])
     elif state_path.is_file():
         state = json.loads(state_path.read_text(encoding="utf-8"))
         if state.get("rtc_max_delay", 0) > 0:

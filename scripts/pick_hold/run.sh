@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The server bundle contains the training split, pooled scales and 24 held-out resets.
+# Closed-loop resets come from PartyMimic's independent 50-layout panel.
 set -euo pipefail
 
 action=${1:-check}
@@ -60,7 +60,7 @@ case "$action" in
         shift
         cd -- "$pm"
         PYTHONPATH="$pm/src" exec "${evaluate[@]}" --model "$checkpoint" \
-            --output "$(dirname -- "$checkpoint")/vla_eval" --protocol strict25 \
+            --output "$(dirname -- "$checkpoint")/vla_eval" --protocol strict25 --max-steps 650 \
             --device "${PICK_HOLD_EVAL_DEVICE:-cuda:0}" "$@"
         ;;
     *)
